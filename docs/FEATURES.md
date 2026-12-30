@@ -1,6 +1,6 @@
 # SecurityScoreCard — Features & Roadmap
 
-Goal: the most exhaustive passive scan possible, without paid APIs, using open source tools integrated into the Docker backend.
+Goal: the most exhaustive scan possible of the public surface of a domain, without paid APIs, using open source tools integrated into the Docker backend. No vulnerability is exploited, but some checks contact the target directly.
 
 ## Legend
 
@@ -89,7 +89,7 @@ Goal: the most exhaustive passive scan possible, without paid APIs, using open s
 
 ---
 
-## 5. Web Content (passive HTML analysis)
+## 5. Web Content (HTML analysis)
 
 | # | Check | Severity | Status | Notes |
 |---|-------|----------|--------|-------|
@@ -116,7 +116,7 @@ Goal: the most exhaustive passive scan possible, without paid APIs, using open s
 | 6.8 | `/.well-known/security.txt` | info | [x] | Checks presence + `Contact:` keyword |
 | 6.9 | Verbose error pages (stack traces) | medium | [x] | `GET /a-random-404-page`, search for patterns |
 | 6.10 | Leaky headers (`Server`, `X-Powered-By`) | info | [x] | |
-| 6.11 | Technology detection (CMS, framework) | info | [ ] | `tool:wappalyzer-cli` or regexes on HTML/headers |
+| 6.11 | Technology detection (CMS, framework) | info | [x] | Regexes on the main response, no extra request: headers (`Server`, `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version`, `X-Generator`), cookie names, `<meta name="generator">`, script/link paths served by the site (`/wp-content/`, `/_next/`…), framework attributes. Product names in the page text are ignored. One finding lists the technologies, with versions when visible |
 
 ---
 
@@ -152,7 +152,7 @@ Goal: the most exhaustive passive scan possible, without paid APIs, using open s
 |---|-------|----------|--------|-------|
 | 9.1 | STARTTLS on the MX | high | [x] | SMTP connection on port 25, check STARTTLS (port 25 blocked → indeterminate, never a hit) |
 | 9.2 | MX TLS certificate | medium | [x] | STARTTLS handshake + chain/hostname/expiry validation (same SMTP connection as 9.1; port 25 blocked → indeterminate) |
-| 9.3 | Open relay test | critical | [ ] | Attempt RCPT TO to an external domain (passive) |
+| 9.3 | Open relay test | critical | [ ] | Attempt RCPT TO to an external domain, then disconnect before DATA: no message is sent |
 | 9.4 | SPF — number of DNS lookups (max 10) | medium | [x] | Count include/a/mx/ptr/exists/redirect mechanisms |
 | 9.5 | DKIM — key size (RSA 1024 = weak) | medium | [ ] | Parse the public key from the TXT record |
 
@@ -178,7 +178,7 @@ Goal: the most exhaustive passive scan possible, without paid APIs, using open s
 |-------|----------------|--------|-------------|
 | **testssl.sh** | Complete TLS (vulns, ciphers, protocols) | ~15 MB | `git clone` + `apt install openssl procps` |
 | **nmap** | Port scanning, service detection | ~25 MB | `apt-get install -y nmap` |
-| **wappalyzer-cli** | Web technology detection | ~50 MB | `npm install -g wappalyzer` (optional) |
+| **wappalyzer-cli** | Web technology detection | ~50 MB | `npm install -g wappalyzer` (optional, not used: 6.11 relies on built-in regexes) |
 
 ### Modified backend Dockerfile (example)
 

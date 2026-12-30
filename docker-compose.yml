@@ -5,6 +5,11 @@ services:
     volumes:
       - db_data:/data
     env_file: .env
+    environment:
+      # Let uvicorn read the client address from the X-Forwarded-For set by nginx.
+      # Trusting every peer is safe only because this service publishes no port:
+      # restrict this value if the backend becomes reachable without the proxy.
+      FORWARDED_ALLOW_IPS: "*"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]

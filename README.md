@@ -12,7 +12,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 | **TLS / SSL** | Certificate validity, chain, TLS versions, ciphers, key size, signature algo, OCSP, CT, vulnerabilities (Heartbleed, POODLE, ROBOT, CRIME…), wildcard cert, SAN coverage | `ssl` stdlib, `cryptography`, `testssl.sh` |
 | **HTTP Headers** | HSTS, CSP, X-Frame-Options, X-Content-Type, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, Cache-Control, X-XSS-Protection | `httpx` |
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |
-| **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers | `httpx`, HTML parser |
+| **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers, technology detection (CMS, frameworks) | `httpx`, HTML parser, regexes |
 | **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key. Domain: SURBL, URIBL, PhishTank | API / DNS |
 | **Subdomains** | Certificate Transparency (crt.sh), takeover detection | HTTPS / DNS |
 | **Leaks (HIBP)** | Data breaches associated with the domain | HaveIBeenPwned API |
@@ -56,7 +56,7 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 
 - **Authorization**: `nmap`, `testssl.sh` and the zone transfer attempt (AXFR) contact the target directly. Only scan domains you are authorized to test.
 - **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
-- **Rate limit**: 5 scan requests per minute.
+- **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
 
 ### Known limitations
 

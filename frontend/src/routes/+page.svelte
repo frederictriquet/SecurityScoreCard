@@ -86,7 +86,7 @@
 <main>
   <header>
     <h1>🔐 SecurityScoreCard</h1>
-    <p>Passive security audit for your domain</p>
+    <p>Security audit for the public surface of your domain</p>
   </header>
 
   <section class="scan-form">
@@ -108,6 +108,9 @@
           {/if}
         </button>
       </div>
+      <p class="authorization-notice">
+        Some checks contact the target directly. Only scan domains you are authorized to test.
+      </p>
       {#if error}
         <p class="error" role="alert">⚠ {error}</p>
       {/if}
@@ -239,6 +242,13 @@
     flex-shrink: 0;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+
+  .authorization-notice {
+    color: #cbd5e1;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    margin: 12px 0 0;
+  }
 
   .error {
     color: #f87171;
