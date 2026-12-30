@@ -163,6 +163,11 @@ def _reputation_patches():
 class TestFullIntegration:
     """Flow API request → Orchestrator → 7 real scanners → DB → API GET."""
 
+    @pytest.fixture(autouse=True)
+    def _hibp_api_key(self, monkeypatch):
+        """Without a key the leaks module has no score."""
+        monkeypatch.setenv("HIBP_API_KEY", "test-hibp-key")
+
     async def test_full_scan_flow_with_real_scanners(self, client):
         """
         Create a scan via the API, run the real orchestrator with the real
@@ -698,3 +703,92 @@ class TestFullIntegration:
         # The grade matches the score
         from app.scanners.orchestrator import score_to_grade
         assert data["grade"] == score_to_grade(data["score"])
+
+
+# ===================================================================
+# Leaks module: unverified results and privacy
+# ===================================================================
+
+
+class TestLeaksIntegration:
+    """[SPEC-7.3] HIBP outcome, from the API request to the API response."""
+
+    async def _scan(self, client, hibp_response):
+        """Scan a poorly configured domain, so that the average of the other
+        modules is far enough from 100 to reveal any weight given to leaks."""
+        from app.scanners.orchestrator import run_scan
+        from tests.conftest import make_cert_info
+
+        expired_cert = make_cert_info(
+            not_after=datetime.now(timezone.utc) - timedelta(days=5),
+        )
+        rep_patches = _reputation_patches()
+
+        with (
+            patch("app.scanners.dns.dns.asyncresolver.Resolver", return_value=_dns_mock()),
+            patch("app.scanners.tls._get_cert_info", new_callable=AsyncMock, return_value=expired_cert),
+            patch("app.scanners.testssl_runner.is_available", return_value=False),
+            rep_patches["resolve_ips"],
+            rep_patches["spamhaus"],
+            rep_patches["env_key"],
+            patch("app.scanners.subdomains._fetch_subdomains", new_callable=AsyncMock, return_value=set()),
+            patch("app.scanners.ports.is_available", return_value=False),
+            patch("app.scanners.ports._check_whois", new_callable=AsyncMock),
+            respx.mock(assert_all_called=False) as router,
+        ):
+            hibp = router.get(url__regex=r".*haveibeenpwned.*").mock(return_value=hibp_response)
+            router.route(url__regex=r"https?://leaks-test\.com.*").mock(
+                return_value=httpx.Response(200, text="<html></html>")
+            )
+
+            resp = await client.post("/api/scans", json={"domain": "leaks-test.com"})
+            scan_id = resp.json()["id"]
+            await run_scan(scan_id, "leaks-test.com")
+            resp = await client.get(f"/api/scans/{scan_id}")
+
+        assert resp.json()["status"] == "completed"
+        return resp, hibp
+
+    @staticmethod
+    def _assert_leaks_excluded(data):
+        modules = {m["name"]: m for m in data["modules"]}
+        leaks = modules.pop("leaks")
+        assert leaks["status"] == "completed"
+        assert leaks["score"] is None
+        assert [f["severity"] for f in leaks["findings"]] == ["info"]
+
+        assert len(modules) == 6
+        weighted = sum(m["score"] * m["weight"] for m in modules.values())
+        weight = sum(m["weight"] for m in modules.values())
+        assert data["score"] == round(weighted / weight)
+        # The scenario must tell exclusion apart from a free 100 or a 0.
+        assert data["score"] != round((weighted + 100 * leaks["weight"]) / (weight + leaks["weight"]))
+        assert data["score"] != round(weighted / (weight + leaks["weight"]))
+
+    async def test_without_key_leaks_is_excluded_and_hibp_not_called(self, client, monkeypatch):
+        monkeypatch.delenv("HIBP_API_KEY", raising=False)
+        resp, hibp = await self._scan(client, httpx.Response(404))
+        assert not hibp.called
+        self._assert_leaks_excluded(resp.json())
+
+    async def test_unverified_domain_is_excluded(self, client, monkeypatch):
+        monkeypatch.setenv("HIBP_API_KEY", "test-hibp-key")
+        resp, hibp = await self._scan(client, httpx.Response(403))
+        assert hibp.called
+        self._assert_leaks_excluded(resp.json())
+
+    async def test_distinct_breaches_without_aliases(self, client, monkeypatch):
+        monkeypatch.setenv("HIBP_API_KEY", "test-hibp-key")
+        resp, _ = await self._scan(client, httpx.Response(200, json={
+            "alice.private": ["Adobe", "LinkedIn"],
+            "bob.private": ["LinkedIn", "Dropbox"],
+            "carol.private": ["Adobe"],
+        }))
+
+        leaks = next(m for m in resp.json()["modules"] if m["name"] == "leaks")
+        assert leaks["score"] == 90
+        assert len(leaks["findings"]) == 1
+        assert leaks["findings"][0]["severity"] == "medium"
+        assert leaks["findings"][0]["title"].startswith("3 known breach")
+        assert "Adobe, Dropbox, LinkedIn." in leaks["findings"][0]["description"]
+        assert ".private" not in resp.text

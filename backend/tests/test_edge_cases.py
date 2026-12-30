@@ -305,8 +305,12 @@ class TestDnsPartialTimeout:
 
 
 class TestHIBPMalformedResponse:
+    @pytest.fixture(autouse=True)
+    def _api_key(self, monkeypatch):
+        monkeypatch.setenv("HIBP_API_KEY", "test-hibp-key")
+
     async def test_hibp_returns_invalid_json(self):
-        """HIBP returns text instead of JSON → info finding, no crash."""
+        """HIBP returns text instead of JSON → info finding, no score."""
         scanner = LeaksScanner()
         with respx.mock:
             respx.get(url__regex=r".*haveibeenpwned.*").mock(
@@ -319,14 +323,11 @@ class TestHIBPMalformedResponse:
 
             result = await scanner.scan("example.com")
 
-        # The scanner catches the JSON exception and returns an info finding
-        assert isinstance(result, ScanResult)
-        assert len(result.findings) >= 1
-        error_findings = [f for f in result.findings if f.severity == "info"]
-        assert len(error_findings) >= 1
+        assert result.score is None
+        assert [f.severity for f in result.findings] == ["info"]
 
     async def test_hibp_returns_truncated_json(self):
-        """HIBP returns truncated JSON → decode error caught."""
+        """HIBP returns truncated JSON → info finding, no score."""
         scanner = LeaksScanner()
         with respx.mock:
             respx.get(url__regex=r".*haveibeenpwned.*").mock(
@@ -339,9 +340,8 @@ class TestHIBPMalformedResponse:
 
             result = await scanner.scan("example.com")
 
-        assert isinstance(result, ScanResult)
-        # The JSONDecodeError exception is caught by the except Exception
-        assert len(result.findings) >= 1
+        assert result.score is None
+        assert [f.severity for f in result.findings] == ["info"]
 
     async def test_hibp_returns_empty_json_object(self):
         """HIBP returns {} → 0 breaches → score 100."""
@@ -356,7 +356,7 @@ class TestHIBPMalformedResponse:
         assert result.score == 100
 
     async def test_hibp_connection_reset(self):
-        """HIBP closes the connection abruptly → info finding."""
+        """HIBP closes the connection abruptly → info finding, no score."""
         scanner = LeaksScanner()
         with respx.mock:
             respx.get(url__regex=r".*haveibeenpwned.*").mock(
@@ -367,7 +367,7 @@ class TestHIBPMalformedResponse:
 
             result = await scanner.scan("example.com")
 
-        assert isinstance(result, ScanResult)
+        assert result.score is None
         conn_findings = [f for f in result.findings if "connection" in f.title.lower()]
         assert len(conn_findings) == 1
 
