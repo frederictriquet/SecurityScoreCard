@@ -22,8 +22,8 @@ case "$CMD" in
     docker compose build
     docker compose up -d
     echo ""
-    echo "✓ Disponible sur http://localhost"
-    echo "  Backend API : http://localhost/api"
+    echo "✓ Disponible sur http://localhost:8080"
+    echo "  Backend API : http://localhost:8080/api"
     echo "  Logs : $0 logs"
     ;;
   down)
