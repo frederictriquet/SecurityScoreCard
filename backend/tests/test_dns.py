@@ -1,5 +1,11 @@
 """Tests for app.scanners.dns — DnsScanner and all its checks."""
 
+import logging
+import socket
+import socketserver
+import threading
+from contextlib import contextmanager
+
 import pytest
 from unittest.mock import AsyncMock, patch
 
@@ -7,7 +13,7 @@ import dns.exception
 import dns.resolver
 import dns.asyncresolver
 
-from app.scanners.dns import DnsScanner, MxProbeResult
+from app.scanners.dns import DnsScanner, MxProbeResult, _probe_open_relay
 from app.scanners.base import FindingData
 from tests.conftest import FakeDnsAnswer, FakeTxtRecord, FakeMxRecord
 
@@ -552,6 +558,112 @@ class TestMxTlsCert:
         assert "self-signed certificate" in cert_findings[0].description
         # No 9.1 finding: STARTTLS was advertised.
         assert all("STARTTLS" not in f.title for f in result.findings)
+
+
+# ===================================================================
+# Open relay probe
+# ===================================================================
+
+
+@contextmanager
+def fake_smtp_server(**replies: str | None):
+    """Run a local SMTP server and yield ``(port, received command lines)``.
+
+    ``replies`` overrides the reply to a verb; None means never answering it.
+    """
+    answers = {
+        "EHLO": "250 fake.test",
+        "MAIL": "250 OK",
+        "RCPT": "250 OK",
+        "DATA": "354 Go ahead",
+        "QUIT": "221 Bye",
+        **replies,
+    }
+    received: list[str] = []
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(b"220 fake.test ESMTP\r\n")
+            for raw in self.rfile:
+                line = raw.decode("ascii").rstrip("\r\n")
+                received.append(line)
+                verb = line.split(" ")[0].upper()
+                answer = answers.get(verb, "502 Command not implemented")
+                if answer is None:
+                    continue
+                self.wfile.write(f"{answer}\r\n".encode("ascii"))
+                if verb == "QUIT":
+                    return
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield server.server_address[1], received
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _verbs(received: list[str]) -> list[str]:
+    return [line.split(" ")[0].upper() for line in received]
+
+
+class TestOpenRelayProbe:
+    """_probe_open_relay against a real SMTP dialogue on a local port.
+
+    Checking the exact verb sequence proves that DATA was never sent.
+    """
+
+    @pytest.mark.parametrize("reply, expected", [
+        ("250 OK", True),
+        ("251 User not local; will forward", True),
+        ("554 Relay access denied", False),
+        ("450 Try again later", None),
+    ])
+    def test_rcpt_reply_decides_and_no_data_sent(self, reply, expected):
+        with fake_smtp_server(RCPT=reply) as (port, received):
+            assert _probe_open_relay("127.0.0.1", port=port) is expected
+        assert _verbs(received) == ["EHLO", "MAIL", "RCPT", "QUIT"]
+
+    def test_envelope_only_uses_reserved_domain(self):
+        with fake_smtp_server() as (port, received):
+            _probe_open_relay("127.0.0.1", port=port)
+        assert received[1].upper().startswith("MAIL FROM:<")
+        assert received[2].upper().startswith("RCPT TO:<")
+        assert all("@example.com>" in line for line in received[1:3])
+
+    @pytest.mark.parametrize("replies, verbs", [
+        ({"EHLO": "550 Go away"}, ["EHLO", "QUIT"]),
+        ({"MAIL": "550 Sender rejected"}, ["EHLO", "MAIL", "QUIT"]),
+        ({"MAIL": "451 Try again later"}, ["EHLO", "MAIL", "QUIT"]),
+    ])
+    def test_refused_before_rcpt_is_indeterminate(self, replies, verbs, caplog):
+        with caplog.at_level(logging.DEBUG, logger="app.scanners.dns"):
+            with fake_smtp_server(**replies) as (port, received):
+                assert _probe_open_relay("127.0.0.1", port=port) is None
+        assert _verbs(received) == verbs
+        assert "open relay probe" in caplog.text
+
+    def test_timeout_is_indeterminate(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="app.scanners.dns"):
+            with fake_smtp_server(RCPT=None) as (port, received):
+                assert _probe_open_relay("127.0.0.1", port=port, timeout=0.3) is None
+        assert _verbs(received) == ["EHLO", "MAIL", "RCPT"]
+        assert "open relay probe" in caplog.text
+
+    def test_connection_refused_is_indeterminate(self, caplog):
+        # Bound but not listening: the port is reserved and refuses connections.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            with caplog.at_level(logging.DEBUG, logger="app.scanners.dns"):
+                assert _probe_open_relay("127.0.0.1", port=sock.getsockname()[1]) is None
+        assert "open relay probe" in caplog.text
+
+    def test_failed_quit_keeps_verdict(self):
+        with fake_smtp_server(QUIT="500 Oops") as (port, received):
+            assert _probe_open_relay("127.0.0.1", port=port) is True
+        assert _verbs(received) == ["EHLO", "MAIL", "RCPT", "QUIT"]
 
 
 # ===================================================================

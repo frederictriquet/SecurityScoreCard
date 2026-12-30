@@ -24,6 +24,11 @@ from app.homograph import (
 
 logger = logging.getLogger(__name__)
 
+# Envelope of the open relay probe. example.com is reserved (RFC 2606), so
+# neither address can belong to a real mailbox.
+_RELAY_PROBE_SENDER = "relay-probe-sender@example.com"
+_RELAY_PROBE_RECIPIENT = "relay-probe-recipient@example.com"
+
 
 @dataclass
 class MxProbeResult:
@@ -646,6 +651,52 @@ def _probe_starttls(mx_host: str, timeout: float = 7.0) -> MxProbeResult:
         # whatever was established before the failure (e.g. a cert verdict if
         # only the connection teardown blew up).
         logger.debug("dns: SMTP probe failed for %s: %s", mx_host, exc)
+        return result
+
+
+def _probe_open_relay(mx_host: str, port: int = 25, timeout: float = 7.0) -> bool | None:
+    """Probe a single MX host for open relaying (blocking, run in an executor).
+
+    Asks the server to accept a recipient in a domain it does not host, then
+    disconnects: the transaction stops before DATA, so no message is ever sent.
+
+    Returns:
+        True  — RCPT TO accepted (250/251): the server agrees to relay.
+        False — RCPT TO permanently rejected (5xx): relaying is refused.
+        None  — indeterminate: connection failure (port 25 blocked, refused,
+                timeout), EHLO or MAIL FROM refused, or temporary (4xx) reply.
+                Must NOT be read as a signal either way.
+
+    Known limitation (deduced, not verified against real servers): a server
+    that checks the SPF policy or the null MX of example.com may reject the
+    transaction before ruling on relaying, which yields a false negative.
+    """
+    import smtplib
+
+    result: bool | None = None
+    try:
+        with smtplib.SMTP(mx_host, port=port, timeout=timeout) as smtp:
+            code, _ = smtp.ehlo()
+            if code != 250:
+                logger.debug("dns: open relay probe: EHLO refused by %s (%s)", mx_host, code)
+                return None
+            code, _ = smtp.mail(_RELAY_PROBE_SENDER)
+            if code != 250:
+                logger.debug("dns: open relay probe: MAIL FROM refused by %s (%s)", mx_host, code)
+                return None
+            code, _ = smtp.rcpt(_RELAY_PROBE_RECIPIENT)
+            if code in (250, 251):
+                result = True
+            elif 500 <= code < 600:
+                result = False
+            else:
+                logger.debug(
+                    "dns: open relay probe: inconclusive RCPT TO reply from %s (%s)", mx_host, code
+                )
+        return result
+    except (OSError, smtplib.SMTPException) as exc:
+        # ``result`` keeps the RCPT TO verdict if only the teardown failed.
+        logger.debug("dns: open relay probe failed for %s: %s", mx_host, exc)
         return result
 
 
