@@ -126,7 +126,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 |---|-------|----------|--------|-------|
 | 7.1 | Spamhaus DNSBL | high | [x] | Free fallback |
 | 7.2 | AbuseIPDB | medium | [x] | If API key available |
-| 7.3 | HIBP (Have I Been Pwned) — domain breaches | high | [x] | API v3 |
+| 7.3 | HIBP (Have I Been Pwned) — domain breaches | low to critical | [x] | API v3 `breachedDomain`; requires `HIBP_API_KEY` (paid subscription) and a domain verified in the HIBP account; severity based on the number of distinct breaches; no key, refused or failed request → info finding, module excluded from the score |
 | 7.4 | Google Safe Browsing | high | [ ] | Free API (limited quota, free API key) |
 | 7.5 | PhishTank | medium | [x] | PhishTank checkurl API; optional `PHISHTANK_API_KEY` (works keyless, lower rate limit); unavailable/not-listed → indeterminate, never penalized |
 | 7.6 | URLhaus (abuse.ch) | high | [ ] | Free API — malware URLs |

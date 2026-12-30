@@ -77,6 +77,7 @@ The orchestrator (`orchestrator.py`) calls each scanner and aggregates the resul
 |----------|-------------|----------|
 | `ABUSEIPDB_API_KEY` | AbuseIPDB API key | No (Spamhaus fallback) |
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No (keyless requests work) |
+| `HIBP_API_KEY` | Have I Been Pwned API key; the scanned domain must be verified in the HIBP account | No (without it, the Leaks module is excluded from the score) |
 
 ## Roadmap
 

@@ -3,7 +3,7 @@
 ## Common interface
 
 Each scanner inherits from `BaseScanner` and implements `scan(domain)`.
-It returns a `ScanResult` with a score (0-100) and a list of findings.
+It returns a `ScanResult` with a score (0-100) and a list of findings. A score of `None` means that nothing could be verified: the module is excluded from the global score.
 
 ## DNS Scanner (`dns.py`)
 
@@ -94,18 +94,38 @@ Steps:
 
 ## Leaks Scanner (`leaks.py`)
 
-**Source**: Have I Been Pwned API v3 (free for domain search)
-**Weight**: 15%
+**Source**: Have I Been Pwned API v3 (`HIBP_API_KEY` required, paid subscription)
+**Weight**: 10%
 
-Endpoint: `GET https://haveibeenpwned.com/api/v3/breacheddomain/{domain}`
+Endpoint: `GET https://haveibeenpwned.com/api/v3/breachedDomain/{domain}`
 
-| Number of breaches | Severity |
-|--------------------|----------|
-| 0 | Info |
+HIBP only answers for domains verified in the account that owns the key.
+The response maps each email alias of the domain to the names of its breaches. The severity depends on the number of distinct breaches, whatever the number of aliases:
+
+| Distinct breaches | Severity |
+|-------------------|----------|
+| 0 (404 or empty response) | No finding, score 100 |
 | 1-2 | Low |
 | 3-5 | Medium |
 | 6-10 | High |
 | > 10 | Critical |
+
+A single finding gives the count and up to 5 breach names. Aliases are never stored or displayed.
+
+When nothing could be verified, the scanner returns an info finding and a score of `None`:
+
+| Situation | Finding |
+|-----------|---------|
+| `HIBP_API_KEY` missing or empty (no request is sent) | Check not performed |
+| 400 | Unsupported domain |
+| 401 | API key rejected |
+| 403 | Domain not verified, or not covered by the subscription |
+| 429 | Rate limit exceeded |
+| Any other status | Unexpected response |
+| Network error | Connection error |
+| Invalid or unexpected JSON | Unreadable response |
+
+**Limit**: when a domain exceeds the subscription, HIBP may answer 200 with only part of the breaches. The response does not say so, and the score can be too high.
 
 ---
 
