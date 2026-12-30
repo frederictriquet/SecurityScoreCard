@@ -56,7 +56,7 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 
 - **Authorization**: `nmap`, `testssl.sh` and the zone transfer attempt (AXFR) contact the target directly. Only scan domains you are authorized to test.
 - **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
-- **Rate limit**: 5 scan requests per minute.
+- **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
 
 ### Known limitations
 

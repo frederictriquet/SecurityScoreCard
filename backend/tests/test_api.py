@@ -9,6 +9,8 @@ from unittest.mock import patch, AsyncMock
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select, func
 from sqlalchemy.orm import selectinload
+from starlette.types import ASGIApp
+from uvicorn import Config
 
 import app.database as _db
 from app.models import Scan, ScanModule, Finding
@@ -755,6 +757,59 @@ class TestRateLimiting:
         for _ in range(10):
             resp = await c.get("/api/scans")
             assert resp.status_code == 200
+
+
+class TestRateLimitingBehindProxy:
+    """The quota follows the client address reported by a trusted proxy only.
+
+    Requests go through the application as uvicorn serves it, so the trust
+    decision is made by uvicorn from FORWARDED_ALLOW_IPS, as in deployment.
+    """
+
+    PROXY = "172.30.0.2"
+
+    @pytest.fixture
+    def connect_from(self, monkeypatch):
+        """Return a factory of HTTP clients connecting from a given address."""
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", self.PROXY)
+        config = Config(app, log_config=None)
+        config.load()
+        served_app = cast(ASGIApp, config.loaded_app)
+        limiter.enabled = True
+        limiter.reset()
+
+        def factory(peer: str) -> AsyncClient:
+            transport = ASGITransport(app=served_app, client=(peer, 50000))
+            return AsyncClient(transport=transport, base_url="http://test")
+
+        yield factory
+        limiter.reset()
+
+    @staticmethod
+    async def _rescan_status(c: AsyncClient, forwarded_for: str) -> int:
+        # An unknown scan counts against the quota without starting a scan.
+        resp = await c.post(
+            "/api/scans/unknown/rescan", headers={"X-Forwarded-For": forwarded_for}
+        )
+        return resp.status_code
+
+    async def test_clients_behind_trusted_proxy_have_separate_quotas(
+        self, connect_from
+    ):
+        async with connect_from(self.PROXY) as c:
+            first = [await self._rescan_status(c, "192.0.2.1") for _ in range(6)]
+            second = [await self._rescan_status(c, "192.0.2.2") for _ in range(6)]
+        assert first == [404] * 5 + [429]
+        assert second == [404] * 5 + [429]
+
+    async def test_forwarded_address_from_untrusted_source_is_ignored(
+        self, connect_from
+    ):
+        async with connect_from("198.51.100.7") as c:
+            statuses = [
+                await self._rescan_status(c, f"192.0.2.{i}") for i in range(1, 7)
+            ]
+        assert statuses == [404] * 5 + [429]
 
 
 # ===================================================================
