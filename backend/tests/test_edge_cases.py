@@ -48,6 +48,7 @@ class TestInfiniteRedirect:
             result = await scanner.scan("loop.example.com")
 
         # The scanner catches the exception and returns a finding
+        assert result.score is not None
         assert result.score < 100
         assert len(result.findings) >= 1
         assert result.findings[0].severity == "high"
@@ -129,6 +130,7 @@ class TestIncompleteCertChain:
         # The cert is valid data-wise, so score = 100 even if verified=False
         # (the verification check is not yet implemented in the base checks)
         assert isinstance(result, ScanResult)
+        assert result.score is not None
         assert result.score >= 0
 
 
@@ -270,6 +272,7 @@ class TestDnsPartialTimeout:
 
         # The scan completes despite the SPF timeout
         assert isinstance(result, ScanResult)
+        assert result.score is not None
         assert result.score >= 0
 
         # SPF failed → error finding
@@ -294,6 +297,7 @@ class TestDnsPartialTimeout:
             result = await scanner.scan("timeout.example.com")
 
         assert isinstance(result, ScanResult)
+        assert result.score is not None
         assert result.score >= 0
         # Several error findings but no crash
         assert len(result.findings) > 0
