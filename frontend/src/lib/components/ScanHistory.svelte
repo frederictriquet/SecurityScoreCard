@@ -1,5 +1,5 @@
 <script>
-  import { getScanHistory, getScanDiff } from '$lib/api.js';
+  import { getScanHistory, getScanDiff } from '#lib/api.js';
 
   /** Current scan id and its domain. */
   export let scanId = '';

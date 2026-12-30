@@ -1,12 +1,12 @@
 <script>
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { getScan, createScan, rescanInPlace } from '$lib/api.js';
-  import ScoreGauge from '$lib/components/ScoreGauge.svelte';
-  import ModuleCard from '$lib/components/ModuleCard.svelte';
-  import ScanStatus from '$lib/components/ScanStatus.svelte';
-  import ScanHistory from '$lib/components/ScanHistory.svelte';
-  import { downloadPdf } from '$lib/exportPdf.js';
+  import { getScan, createScan, rescanInPlace } from '#lib/api.js';
+  import ScoreGauge from '#lib/components/ScoreGauge.svelte';
+  import ModuleCard from '#lib/components/ModuleCard.svelte';
+  import ScanStatus from '#lib/components/ScanStatus.svelte';
+  import ScanHistory from '#lib/components/ScanHistory.svelte';
+  import { downloadPdf } from '#lib/exportPdf.js';
 
   // Always replaced as a whole by the API response, never mutated.
   let scan = $state.raw(null);

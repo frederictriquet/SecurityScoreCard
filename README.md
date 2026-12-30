@@ -68,7 +68,7 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 ## Stack
 
 - **Backend**: Python 3.12 — FastAPI + SQLAlchemy async + aiosqlite (SQLite)
-- **Frontend**: SvelteKit 5 (static build via `adapter-static`) + nginx
+- **Frontend**: SvelteKit 3 / Svelte 5 (static build via `adapter-static`) + nginx
 - **Infra**: Docker Compose (2 services: backend + frontend)
 - **CI/CD**: GitHub Actions → GHCR
 
