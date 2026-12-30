@@ -116,7 +116,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 | 6.8 | `/.well-known/security.txt` | info | [x] | Checks presence + `Contact:` keyword |
 | 6.9 | Verbose error pages (stack traces) | medium | [x] | `GET /a-random-404-page`, search for patterns |
 | 6.10 | Leaky headers (`Server`, `X-Powered-By`) | info | [x] | |
-| 6.11 | Technology detection (CMS, framework) | info | [ ] | `tool:wappalyzer-cli` or regexes on HTML/headers |
+| 6.11 | Technology detection (CMS, framework) | info | [x] | Regexes on the main response, no extra request: headers (`Server`, `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version`, `X-Generator`), cookie names, `<meta name="generator">`, script/link paths served by the site (`/wp-content/`, `/_next/`…), framework attributes. Product names in the page text are ignored. One finding lists the technologies, with versions when visible |
 
 ---
 
@@ -178,7 +178,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 |-------|----------------|--------|-------------|
 | **testssl.sh** | Complete TLS (vulns, ciphers, protocols) | ~15 MB | `git clone` + `apt install openssl procps` |
 | **nmap** | Port scanning, service detection | ~25 MB | `apt-get install -y nmap` |
-| **wappalyzer-cli** | Web technology detection | ~50 MB | `npm install -g wappalyzer` (optional) |
+| **wappalyzer-cli** | Web technology detection | ~50 MB | `npm install -g wappalyzer` (optional, not used: 6.11 relies on built-in regexes) |
 
 ### Modified backend Dockerfile (example)
 

@@ -2001,3 +2001,222 @@ class TestCookieDomainScope:
         _analyze_cookie("sess=abc; Secure; HttpOnly; SameSite=Lax", "/", seen, findings)
         domain_findings = [f for f in findings if "scope" in f.title.lower()]
         assert len(domain_findings) == 0
+
+
+# ===================================================================
+# Technology detection (6.11)
+# ===================================================================
+
+
+TECH_TITLE = "Web technologies detected"
+
+
+def _mock_site(html="", headers=None, cookies=(), status=200):
+    """Mock example.com: the given home page, 404 everywhere else."""
+    import respx
+
+    response_headers = [(h["name"], "value") for h in SECURITY_HEADERS]
+    response_headers += list((headers or {}).items())
+    response_headers += [("set-cookie", c) for c in cookies]
+    respx.get(url__eq="https://example.com/").mock(
+        return_value=httpx.Response(status, headers=response_headers, text=html)
+    )
+    respx.options(url__regex=r"https://example\.com").mock(return_value=httpx.Response(200))
+    respx.get(url__regex=r"https?://example\.com").mock(return_value=httpx.Response(404))
+
+
+async def _scan_site(scanner, **site):
+    import respx
+
+    with respx.mock:
+        _mock_site(**site)
+        return await scanner.scan("example.com")
+
+
+def _technologies(result) -> dict:
+    """Return {name: version} from the technology finding, {} without one."""
+    import json
+
+    found = [f for f in result.findings if f.title == TECH_TITLE]
+    assert len(found) <= 1
+    if not found:
+        return {}
+    return {t["name"]: t["version"] for t in json.loads(found[0].raw_data)["technologies"]}
+
+
+class TestTechnologyDetection:
+    async def test_single_info_finding_from_html_and_headers(self, scanner):
+        import json
+
+        result = await _scan_site(
+            scanner,
+            html=(
+                '<html><head><meta name="generator" content="WordPress 6.4.2">'
+                '<link rel="stylesheet" href="/wp-content/themes/x/style.css"></head></html>'
+            ),
+            headers={"server": "Apache/2.4.41 (Ubuntu)", "x-powered-by": "PHP/7.4.3"},
+        )
+
+        [finding] = [f for f in result.findings if f.title == TECH_TITLE]
+        assert finding.severity == "info"
+        assert finding.remediation
+        for label in ("WordPress 6.4.2", "Apache HTTP Server 2.4.41", "PHP 7.4.3"):
+            assert label in finding.description
+        assert json.loads(finding.raw_data)["technologies"][-1] == {
+            "name": "WordPress",
+            "version": "6.4.2",
+            "evidence": ["meta: generator", "path: /wp-content/"],
+        }
+        # The leaky-header findings (6.10) are still reported on their own
+        titles = [f.title for f in result.findings]
+        assert "Informational header exposed: server" in titles
+        assert "Informational header exposed: x-powered-by" in titles
+
+    @pytest.mark.parametrize("headers, expected", [
+        ({"server": "nginx"}, {"nginx": None}),
+        ({"server": "Apache-Coyote/1.1"}, {"Apache Tomcat": None}),
+        ({"server": "Microsoft-IIS/10.0", "x-aspnet-version": "4.0.30319",
+          "x-aspnetmvc-version": "5.2", "x-powered-by": "ASP.NET"},
+         {"Microsoft IIS": "10.0", "ASP.NET": "4.0.30319", "ASP.NET MVC": "5.2"}),
+        ({"x-powered-by": "Express"}, {"Express": None}),
+        ({"x-powered-by": "Next.js 12.1.0"}, {"Next.js": "12.1.0"}),
+        ({"x-generator": "Drupal 10 (https://www.drupal.org)"}, {"Drupal": "10"}),
+        ({"server": "web-frontend-3"}, {}),
+    ])
+    async def test_headers(self, scanner, headers, expected):
+        assert _technologies(await _scan_site(scanner, headers=headers)) == expected
+
+    @pytest.mark.parametrize("html, expected", [
+        ("<META CONTENT='Joomla! - Open Source Content Management' NAME=generator>", {"Joomla": None}),
+        ('<meta name="generator" content="Docusaurus v2.4.1">', {"Docusaurus": "2.4.1"}),
+        ('<meta name="generator" content="TYPO3 CMS">', {"TYPO3": None}),
+        ('<script src="/_next/static/chunks/main.js"></script>', {"Next.js": None}),
+        ('<script src="https://cdn.example.com/wp-includes/js/a.js"></script>', {"WordPress": None}),
+        ('<link rel="modulepreload" href="./_app/immutable/entry/start.js">', {"SvelteKit": None}),
+        ('<app-root title="a > b" ng-version="17.0.1"></app-root>', {"Angular": "17.0.1"}),
+        ('<div id="__nuxt"></div>', {"Nuxt": None}),
+        ('<input type="hidden" name="csrfmiddlewaretoken" value="x">', {"Django": None}),
+    ])
+    async def test_html(self, scanner, html, expected):
+        assert _technologies(await _scan_site(scanner, html=html)) == expected
+
+    async def test_cookies_of_response_and_redirects(self, scanner):
+        import respx
+
+        with respx.mock:
+            respx.get(url__eq="https://example.com/").mock(return_value=httpx.Response(
+                302, headers={"location": "/home", "set-cookie": "laravel_session=a; Path=/"}))
+            respx.get(url__eq="https://example.com/home").mock(return_value=httpx.Response(
+                200, headers={"set-cookie": "PHPSESSID=b; Path=/"}))
+            respx.options(url__regex=r"https://example\.com").mock(return_value=httpx.Response(200))
+            respx.get(url__regex=r"https?://example\.com").mock(return_value=httpx.Response(404))
+            result = await scanner.scan("example.com")
+
+        assert _technologies(result) == {"Laravel": None, "PHP": None}
+
+    @pytest.mark.parametrize("html", [
+        "",
+        "<html><body><p>Hello</p></body></html>",
+        # Names in the text, the title or the metadata
+        "<title>WordPress 6.4 vs Drupal</title><p>We migrate WordPress, Next.js and PHP/7.4 sites.</p>",
+        '<meta name="description" content="WordPress 6.4.2 experts">',
+        '<meta name="generator" content="Theme for WordPress 6.4.2">',
+        '<meta name="generator" content="Concrete Builders 2">',
+        # Markup that is quoted, not used
+        '<pre>&lt;script src="/wp-content/a.js"&gt;&lt;/script&gt;</pre>',
+        '<!-- <script src="/wp-content/a.js"></script> -->',
+        "<textarea><div id=\"__next\"></div></textarea>",
+        "<script>var s = '<link href=\"/wp-content/a.css\">';</script>",
+        "<img alt='<script src=\"/_next/static/a.js\">'>",
+        # Links to, and resources from, other sites
+        '<a href="/wp-content/guide.pdf">guide</a>',
+        '<script src="https://other.org/wp-content/a.js"></script>',
+        '<script src="https://notexample.com/wp-content/a.js"></script>',
+    ])
+    async def test_no_finding_without_structural_hint(self, scanner, html):
+        result = await _scan_site(scanner, html=html, cookies=["sessionid=1", "lang=php"])
+        assert _technologies(result) == {}
+
+    async def test_score_and_requests_unchanged_by_detection(self, scanner):
+        import respx
+
+        outcomes = []
+        for html in (
+            "<html><head></head></html>",
+            '<html><head><meta name="generator" content="WordPress 6.4.2"></head></html>',
+        ):
+            with respx.mock:
+                _mock_site(html=html)
+                result = await scanner.scan("example.com")
+                requests = sorted((c.request.method, str(c.request.url)) for c in respx.calls)
+            outcomes.append((bool(_technologies(result)), result.score, requests))
+
+        plain, detected = outcomes
+        assert (plain[0], detected[0]) == (False, True)
+        assert plain[1:] == detected[1:]
+
+    async def test_independent_from_security_parser(self, scanner):
+        # The unparseable URL makes _HTMLSecurityParser raise on the first tag
+        html = (
+            '<script src="https://[broken/a.js"></script>'
+            '<meta name="generator" content="Hugo 0.111.3">'
+        )
+        with pytest.raises(ValueError):
+            _HTMLSecurityParser("example.com").feed(html)
+        assert _technologies(await _scan_site(scanner, html=html)) == {"Hugo": "0.111.3"}
+
+    @pytest.mark.parametrize("chunk", [
+        "<", "<a ", "<!--", "<a b=\"", "<a b='\"", "<a =", "<script>", "<a" + " " * 50, "a=\"'<a ",
+        "<script src=/static/version1", "<link href='/wp-'>",
+    ])
+    def test_hostile_html_is_processed_in_linear_time(self, chunk):
+        import time
+        from app.scanners.headers import _MAX_TECH_HTML, _detect_technologies
+
+        html = chunk * (_MAX_TECH_HTML // len(chunk))
+        response = httpx.Response(
+            200, text=html, request=httpx.Request("GET", "https://example.com/")
+        )
+        start = time.process_time()
+        _detect_technologies("example.com", response)
+        # Quadratic behaviour on 500,000 characters takes minutes
+        assert time.process_time() - start < 10
+
+    async def test_end_to_end_from_validator_to_database(self, isolated_db):
+        """Domain validator → orchestrator → real scanner → stored finding."""
+        import json
+
+        import respx
+        from sqlalchemy import select
+
+        from app.models import Finding, Scan
+        from app.scanners.orchestrator import run_scan
+        from app.schemas import ScanCreate
+
+        domain = ScanCreate(domain="https://Example.com/blog?p=1").domain
+        async with isolated_db() as session:
+            scan = Scan(domain=domain)
+            session.add(scan)
+            await session.commit()
+            scan_id = scan.id
+
+        with (
+            respx.mock,
+            patch("app.scanners.orchestrator.SCANNERS", [HeadersScanner()]),
+        ):
+            _mock_site(
+                html='<meta name="generator" content="WordPress 6.4.2">',
+                headers={"x-powered-by": "PHP/8.2.1"},
+            )
+            await run_scan(scan_id, domain)
+
+        async with isolated_db() as session:
+            scan = await session.get(Scan, scan_id)
+            finding = (await session.execute(
+                select(Finding).where(Finding.title == TECH_TITLE)
+            )).scalar_one()
+
+        assert (scan.status, scan.score, scan.grade) == ("completed", 100, "A")
+        assert finding.severity == "info"
+        assert "PHP 8.2.1, WordPress 6.4.2" in finding.description
+        assert [t["name"] for t in json.loads(finding.raw_data)["technologies"]] == ["PHP", "WordPress"]

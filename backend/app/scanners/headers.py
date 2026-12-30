@@ -1,7 +1,11 @@
 import asyncio
+import json
 import logging
+import re
+from collections.abc import Iterator
 
 import httpx
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
@@ -124,6 +128,182 @@ EXPOSED_FILES = [
      "A database backup file is exposed.",
      "Remove backup files from the public web directory."),
 ]
+
+
+# --- Technology detection signatures [SPEC-6.11] ---
+#
+# In every pattern below, group 1 (when present) captures the version. The input
+# comes from an untrusted site: keep each pattern free of nested or adjacent
+# overlapping quantifiers.
+
+_VERSION = r"(\d[\w.+-]{0,30})"
+
+# Products announced in Server / X-Powered-By.
+_HEADER_PRODUCTS = [
+    (name, re.compile(pattern, re.IGNORECASE))
+    for name, pattern in [
+        ("Apache HTTP Server", rf"\bapache(?!-coyote| tomcat)\b(?:/{_VERSION})?"),
+        # The Coyote version is the connector's, not Tomcat's.
+        ("Apache Tomcat", rf"\bapache-coyote\b|\btomcat\b(?:/{_VERSION})?"),
+        ("nginx", rf"\bnginx\b(?:/{_VERSION})?"),
+        ("OpenResty", rf"\bopenresty\b(?:/{_VERSION})?"),
+        ("Microsoft IIS", rf"\bmicrosoft-iis\b(?:/{_VERSION})?"),
+        ("LiteSpeed", r"\blitespeed\b"),
+        ("Caddy", r"\bcaddy\b"),
+        ("Cloudflare", r"\bcloudflare\b"),
+        ("Jetty", rf"\bjetty\b(?:[(/]{_VERSION})?"),
+        ("Kestrel", r"\bkestrel\b"),
+        ("Gunicorn", rf"\bgunicorn\b(?:/{_VERSION})?"),
+        ("Uvicorn", r"\buvicorn\b"),
+        ("Werkzeug", rf"\bwerkzeug\b(?:/{_VERSION})?"),
+        ("Phusion Passenger", rf"\bphusion passenger\b(?:\(r\))?(?:[ /]{_VERSION})?"),
+        ("OpenSSL", rf"\bopenssl\b(?:/{_VERSION})?"),
+        ("Python", rf"\bpython\b(?:/{_VERSION})?"),
+        ("PHP", rf"\bphp\b(?:/{_VERSION})?"),
+        ("ASP.NET", r"\basp\.net\b"),
+        ("Express", r"(?:^|,)\s*express\s*(?:,|$)"),
+        ("Next.js", rf"\bnext\.js\b(?:[ /]{_VERSION})?"),
+        ("Nuxt", rf"\bnuxt(?:\.js)?\b(?:[ /]{_VERSION})?"),
+        ("Craft CMS", r"\bcraft cms\b"),
+        ("Strapi", r"\bstrapi\b"),
+    ]
+]
+
+# Headers whose whole value is a version number.
+_VERSION_HEADERS = {
+    "x-aspnet-version": "ASP.NET",
+    "x-aspnetmvc-version": "ASP.NET MVC",
+}
+
+# Products declared in <meta name="generator"> or X-Generator. The name must
+# open the value, so that "Theme for WordPress" is not read as WordPress.
+_GENERATORS = [
+    (name, re.compile(rf"(?:{pattern})(?![\w-])(?: cms)?(?: v?{_VERSION})?", re.IGNORECASE))
+    for name, pattern in [
+        ("WordPress", r"wordpress"),
+        ("WooCommerce", r"woocommerce"),
+        ("Elementor", r"elementor"),
+        ("Drupal", r"drupal"),
+        ("Joomla", r"joomla!?"),
+        ("TYPO3", r"typo3"),
+        ("PrestaShop", r"prestashop"),
+        ("Contao", r"contao"),
+        ("Concrete CMS", r"concrete5|concrete cms"),
+        ("Craft CMS", r"craft cms"),
+        ("SPIP", r"spip"),
+        ("Plone", r"plone"),
+        ("Ghost", r"ghost"),
+        ("MediaWiki", r"mediawiki"),
+        ("DokuWiki", r"dokuwiki"),
+        ("Discourse", r"discourse"),
+        ("vBulletin", r"vbulletin"),
+        ("Blogger", r"blogger"),
+        ("Wix", r"wix\.com"),
+        ("Webflow", r"webflow"),
+        ("Hugo", r"hugo"),
+        ("Jekyll", r"jekyll"),
+        ("Hexo", r"hexo"),
+        ("Eleventy", r"eleventy"),
+        ("Gatsby", r"gatsby"),
+        ("Astro", r"astro"),
+        ("Docusaurus", r"docusaurus"),
+        ("VuePress", r"vuepress"),
+        ("VitePress", r"vitepress"),
+    ]
+]
+
+# Default cookie names (matched against the whole name). Generic names such as
+# "sessionid" or "XSRF-TOKEN" are left out: several stacks share them.
+_COOKIE_NAMES = [
+    (name, re.compile(pattern, re.IGNORECASE))
+    for name, pattern in [
+        ("PHP", r"phpsessid"),
+        ("Java", r"jsessionid"),
+        ("ASP.NET", r"asp\.net_sessionid|\.aspxauth"),
+        ("ASP.NET Core", r"\.aspnetcore\..*"),
+        ("Classic ASP", r"aspsessionid[a-z]{8}"),
+        ("WordPress", r"wordpress_.*|wp-settings-.*"),
+        ("WooCommerce", r"woocommerce_.*|wp_woocommerce_session_.*"),
+        ("Drupal", r"s?sess[0-9a-f]{32}"),
+        ("TYPO3", r"fe_typo_user|be_typo_user"),
+        ("PrestaShop", r"prestashop-[0-9a-f]+"),
+        ("Magento", r"x-magento-vary|mage-.*"),
+        ("Shopify", r"_shopify_.*"),
+        ("Craft CMS", r"craftsessionid"),
+        ("Laravel", r"laravel_session"),
+        ("CodeIgniter", r"ci_session"),
+        ("CakePHP", r"cakephp"),
+        ("Django", r"django_language"),
+        ("Express", r"connect\.sid"),
+        ("Play Framework", r"play_session"),
+    ]
+]
+
+# Characteristic paths of the scripts and <link> resources served by the site.
+_RESOURCE_PATHS = [
+    (name, re.compile(pattern))
+    for name, pattern in [
+        ("WordPress", r"/wp-(?:content|includes|json)/"),
+        ("WooCommerce", r"/wp-content/plugins/woocommerce/"),
+        ("Drupal", r"/sites/(?:default|all)/(?:files|themes|modules)/|/core/misc/drupal"),
+        ("Joomla", r"/media/(?:jui|system/js)/|/components/com_[a-z]"),
+        ("TYPO3", r"/typo3(?:conf|temp)/"),
+        ("Magento", r"/static/(?:version\d+/)?frontend/"),
+        ("PrestaShop", r"/modules/ps_[a-z]"),
+        ("Shopify", r"/cdn/shop/"),
+        ("Bitrix", r"/bitrix/(?:js|templates|cache)/"),
+        ("Next.js", r"/_next/static/"),
+        ("Nuxt", r"/_nuxt/"),
+        ("SvelteKit", r"/_app/immutable/"),
+        ("Astro", r"/_astro/"),
+        ("Blazor", r"/_framework/blazor\."),
+        ("ASP.NET", r"/(?:Web|Script)Resource\.axd"),
+        ("JavaServer Faces", r"/(?:javax|jakarta)\.faces\.resource/"),
+    ]
+]
+
+# Attribute names that only one framework writes.
+_FRAMEWORK_ATTRIBUTES = {
+    "ng-version": "Angular",
+    "ng-app": "AngularJS",
+    "data-reactroot": "React",
+    "data-server-rendered": "Vue.js",
+    "data-n-head": "Nuxt",
+    "data-sveltekit-preload-data": "SvelteKit",
+    "data-sveltekit-preload-code": "SvelteKit",
+    "data-drupal-selector": "Drupal",
+    "data-drupal-link-system-path": "Drupal",
+    "data-wf-page": "Webflow",
+    "data-wf-site": "Webflow",
+    "wire:id": "Livewire",
+}
+
+# Values of id= / name= that only one framework writes.
+_FRAMEWORK_IDENTIFIERS = {
+    "__next": "Next.js",
+    "__NEXT_DATA__": "Next.js",
+    "__nuxt": "Nuxt",
+    "__NUXT_DATA__": "Nuxt",
+    "___gatsby": "Gatsby",
+    "__VIEWSTATE": "ASP.NET",
+    "csrfmiddlewaretoken": "Django",
+}
+
+# The hints sit in the first part of a page; the cap bounds the CPU time.
+_MAX_TECH_HTML = 500_000
+_MAX_TECH_VALUE = 2_000
+_MAX_TECH_EVIDENCE = 5
+
+_TAG_OPEN_RE = re.compile(r"<(?:!--|([a-zA-Z][^\s/>]*))")
+_TAG_CLOSE_RE = re.compile(r"[\s/]*>")
+_ATTRIBUTE_RE = re.compile(
+    r"""[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>][^\s>]*)))?"""
+)
+# Elements whose content is text, even when it looks like markup.
+_RAW_TEXT_END = {
+    tag: re.compile(rf"</{tag}[\s/>]", re.IGNORECASE)
+    for tag in ("script", "style", "textarea", "title", "xmp", "iframe")
+}
 
 
 class _HTMLSecurityParser(HTMLParser):
@@ -284,6 +464,11 @@ class HeadersScanner(BaseScanner):
                 remediation="Remove comments containing sensitive information before going to production.",
             ))
 
+        # Technology detection [SPEC-6.11]
+        technologies = _detect_technologies(domain, response)
+        if technologies:
+            findings.append(_technology_finding(technologies))
+
         # X-XSS-Protection deprecated but reported if disabled
         xss_prot = headers.get("x-xss-protection", "")
         if xss_prot.strip() == "0":
@@ -313,6 +498,144 @@ class HeadersScanner(BaseScanner):
 
 
 # --- Helper functions ---
+
+
+def _iter_tags(html: str) -> Iterator[tuple[str, dict[str, str]]]:
+    """Yields (tag, attributes) for each start tag, in linear time.
+
+    Comments and raw text elements are skipped, so markup that is only quoted
+    there is not reported. As in a browser, an unterminated comment, tag or raw
+    text element extends to the end of the document.
+    """
+    pos = 0
+    while opening := _TAG_OPEN_RE.search(html, pos):
+        pos = opening.end()
+        if opening[1] is None:
+            # Step back over the dashes: "<!-->" is a complete comment.
+            end = html.find("-->", pos - 2)
+            if end == -1:
+                return
+            pos = end + 3
+            continue
+
+        attrs: dict[str, str] = {}
+        while attr := _ATTRIBUTE_RE.match(html, pos):
+            pos = attr.end()
+            value = attr[2] or attr[3] or attr[4] or ""
+            attrs.setdefault(attr[1].lower(), unescape(value[:_MAX_TECH_VALUE]))
+        closing = _TAG_CLOSE_RE.match(html, pos)
+        if closing is None:
+            return
+        pos = closing.end()
+
+        tag = opening[1].lower()
+        yield tag, attrs
+
+        if tag in _RAW_TEXT_END:
+            end_tag = _RAW_TEXT_END[tag].search(html, pos)
+            if end_tag is None:
+                return
+            pos = end_tag.start()
+
+
+def _own_resource_path(url: str, own_hosts: set[str]) -> str | None:
+    """Returns the path of a resource served by the site, None for a third party.
+
+    A script embedded from someone else's WordPress says nothing about the
+    scanned site.
+    """
+    try:
+        parsed = urlparse(url.strip())
+        host = parsed.hostname
+    except ValueError as exc:
+        logger.debug("headers: unparseable resource URL %r ignored: %s", url[:200], exc)
+        return None
+    if parsed.scheme not in ("", "http", "https"):
+        return None
+    if host and not any(host == own or host.endswith(f".{own}") for own in own_hosts):
+        return None
+    return f"/{parsed.path}"
+
+
+def _detect_technologies(domain: str, response: httpx.Response) -> list[dict]:
+    """Identifies the CMS, frameworks and servers from the main response [SPEC-6.11].
+
+    Only structural hints count (headers, cookie names, tags and attributes); a
+    product name in the text of the page is ignored. No request is sent.
+    """
+    found: dict[str, dict] = {}
+
+    def add(name: str, evidence: str, version: str | None = None) -> None:
+        tech = found.setdefault(name, {"name": name, "version": None, "evidence": []})
+        if version and not tech["version"]:
+            tech["version"] = version.rstrip(".+-")
+        if evidence not in tech["evidence"] and len(tech["evidence"]) < _MAX_TECH_EVIDENCE:
+            tech["evidence"].append(evidence)
+
+    def add_generator(value: str, evidence: str) -> None:
+        for name, pattern in _GENERATORS:
+            if match := pattern.match(value.strip()):
+                add(name, evidence, match[1])
+
+    # Headers
+    for header in ("server", "x-powered-by"):
+        value = response.headers.get(header, "")[:_MAX_TECH_VALUE]
+        for name, pattern in _HEADER_PRODUCTS:
+            if match := pattern.search(value):
+                add(name, f"header: {header}", match[1] if pattern.groups else None)
+    for header, name in _VERSION_HEADERS.items():
+        if header in response.headers:
+            match = re.match(_VERSION, response.headers[header].strip())
+            add(name, f"header: {header}", match[1] if match else None)
+    add_generator(response.headers.get("x-generator", "")[:_MAX_TECH_VALUE], "header: x-generator")
+
+    # Cookies set by the response and by the redirects leading to it
+    for resp in [*response.history, response]:
+        for set_cookie in resp.headers.get_list("set-cookie"):
+            cookie = set_cookie.split("=", 1)[0].strip()[:100]
+            for name, pattern in _COOKIE_NAMES:
+                if pattern.fullmatch(cookie):
+                    add(name, f"cookie: {cookie}")
+
+    # HTML
+    own_hosts = {host.removeprefix("www.") for host in (domain, response.url.host)}
+    for tag, attrs in _iter_tags(response.text[:_MAX_TECH_HTML]):
+        if tag == "meta" and attrs.get("name", "").lower() == "generator":
+            add_generator(attrs.get("content", ""), "meta: generator")
+
+        url = attrs.get({"script": "src", "link": "href"}.get(tag, ""), "")
+        path = _own_resource_path(url, own_hosts) if url else None
+        if path:
+            for name, pattern in _RESOURCE_PATHS:
+                if match := pattern.search(path):
+                    add(name, f"path: {match[0]}")
+
+        for attr in attrs.keys() & _FRAMEWORK_ATTRIBUTES.keys():
+            version = re.fullmatch(_VERSION, attrs[attr]) if attr == "ng-version" else None
+            add(_FRAMEWORK_ATTRIBUTES[attr], f"attribute: {attr}", version[1] if version else None)
+        for attr in ("id", "name"):
+            identifier = attrs.get(attr, "")
+            if identifier in _FRAMEWORK_IDENTIFIERS:
+                add(_FRAMEWORK_IDENTIFIERS[identifier], f"attribute: {attr}={identifier}")
+
+    return sorted(found.values(), key=lambda tech: tech["name"].lower())
+
+
+def _technology_finding(technologies: list[dict]) -> FindingData:
+    """Builds the single finding listing the detected technologies [SPEC-6.11]."""
+    # The title carries no technology name: it identifies the finding when two
+    # scans of a domain are compared.
+    labels = [f"{t['name']} {t['version']}" if t["version"] else t["name"] for t in technologies]
+    return FindingData(
+        severity="info",
+        title="Web technologies detected",
+        description=f"The home page response reveals the following technologies: {', '.join(labels)}.",
+        remediation=(
+            "Keep these components up to date and hide their version numbers where possible "
+            "(generator tag, Server and X-Powered-By headers)."
+        ),
+        raw_data=json.dumps({"technologies": technologies}),
+    )
 
 
 async def _check_cors(base_url: str, findings: list) -> None:
