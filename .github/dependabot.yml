@@ -9,11 +9,6 @@ updates:
     groups:
       svelte:
         patterns: ["@sveltejs/*", "svelte", "vite"]
-    ignore:
-      # Vulnérabilité cookie dans @sveltejs/kit : non exploitable avec
-      # adapter-static (pas de SSR ni dev server en production)
-      - dependency-name: "cookie"
-        update-types: ["version-update:semver-patch"]
 
   - package-ecosystem: "docker"
     directory: "/backend"
