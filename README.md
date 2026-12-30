@@ -1,20 +1,69 @@
 # SecurityScoreCard
 
-Passive security audit tool for web domains. Runs non-intrusive scans and displays an A–F score with detailed findings.
+Security audit tool for the public surface of a web domain. Enter `example.com` and get an A–F grade with the list of issues found, each with its severity and, in most cases, a remediation.
+
+No vulnerability is exploited, but some checks contact the target directly: see [Before you scan](#before-you-scan).
 
 ## Scan Modules
 
 | Module | Checks | Tools |
 |--------|--------|-------|
-| **DNS Health** | SPF, DMARC, DKIM, DNSSEC, MX, CAA, MTA-STS, DANE, TLS-RPT, BIMI, AXFR, wildcard, NS redundancy | `dnspython` |
+| **DNS Health** | SPF (including the 10-lookup limit), DMARC, DKIM, DNSSEC, MX, STARTTLS and certificate on the MX, CAA, MTA-STS, DANE, TLS-RPT, BIMI, AXFR, wildcard, NS redundancy, homograph domains | `dnspython` |
 | **TLS / SSL** | Certificate validity, chain, TLS versions, ciphers, key size, signature algo, OCSP, CT, vulnerabilities (Heartbleed, POODLE, ROBOT, CRIME…), wildcard cert, SAN coverage | `ssl` stdlib, `cryptography`, `testssl.sh` |
 | **HTTP Headers** | HSTS, CSP, X-Frame-Options, X-Content-Type, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, Cache-Control, X-XSS-Protection | `httpx` |
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |
 | **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers | `httpx`, HTML parser |
-| **IP Reputation** | AbuseIPDB, Spamhaus DNSBL | API / DNS |
+| **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key. Domain: SURBL, URIBL, PhishTank | API / DNS |
 | **Subdomains** | Certificate Transparency (crt.sh), takeover detection | HTTPS / DNS |
 | **Leaks (HIBP)** | Data breaches associated with the domain | HaveIBeenPwned API |
 | **Ports & WHOIS** | Top 100 ports, dangerous port detection, service identification, WHOIS age/registrar | `nmap`, `python-whois` |
+
+## How It Works
+
+A scan runs seven modules in parallel: DNS, TLS, headers (which also covers cookies and web content), reputation, subdomains, leaks and ports. Results appear in the UI as the modules complete.
+
+### Scoring
+
+Each module starts at 100 and loses points for every finding:
+
+| Severity | Points lost |
+|----------|-------------|
+| critical | 30 |
+| high | 20 |
+| medium | 10 |
+| low | 5 |
+| info | 0 |
+
+The global score is the weighted average of the modules:
+
+| Module | Weight |
+|--------|--------|
+| DNS | 20% |
+| TLS | 20% |
+| Headers, cookies, web content | 15% |
+| Reputation | 15% |
+| Subdomains | 10% |
+| Leaks | 10% |
+| Ports & WHOIS | 10% |
+
+Grades: A from 90, B from 80, C from 70, D from 60, F below 60. A module that crashes scores 0.
+
+### History and export
+
+Submitting a domain again adds a scan to its history. The scan page shows the score change since the previous scan and the findings that appeared or were resolved. From that page, a scan can be re-run either as a new history entry or in place, which overwrites its results. Reports can be exported as PDF.
+
+## Before You Scan
+
+- **Authorization**: `nmap`, `testssl.sh` and the zone transfer attempt (AXFR) contact the target directly. Only scan domains you are authorized to test.
+- **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
+- **Rate limit**: 5 scan requests per minute.
+
+### Known limitations
+
+- **Leaks (HIBP)**: this module currently checks nothing. The API requires a key that the code does not send, so the module reports an info finding and keeps its score of 100.
+- **MX checks**: STARTTLS and the MX certificate need outbound port 25. If it is blocked, the result is indeterminate and does not affect the score.
+- **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
+- **Subdomain takeover**: at most 30 subdomains are probed per scan.
 
 ## Stack
 
@@ -37,7 +86,7 @@ cp .env.example .env
 ./dev.sh up
 ```
 
-The app is available at `http://localhost`.
+The app is available at `http://localhost:8080`.
 
 ### dev.sh commands
 
@@ -55,7 +104,7 @@ The app is available at `http://localhost`.
 ### Prerequisites
 
 - Docker + Docker Compose
-- Port 80 open
+- Port 8080 open (published by `docker-compose.yml`)
 
 ```bash
 # Debian/Ubuntu
@@ -103,6 +152,7 @@ npm run dev   # http://localhost:5173
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `ABUSEIPDB_API_KEY` | AbuseIPDB API key (free tier) | No — falls back to Spamhaus DNS |
+| `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No — works without a key |
 
 ## Architecture
 
