@@ -86,7 +86,7 @@
 <main>
   <header>
     <h1>🔐 SecurityScoreCard</h1>
-    <p>Passive security audit for your domain</p>
+    <p>Security audit for the public surface of your domain</p>
   </header>
 
   <section class="scan-form">
