@@ -5,6 +5,11 @@ on:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+  # Merges made with GITHUB_TOKEN (Dependabot auto-merge) do not trigger "push"
+  # workflows, so master is also checked daily and can be checked on demand.
+  schedule:
+    - cron: "17 4 * * *" # daily, UTC; off the hour to avoid GitHub's peak load
+  workflow_dispatch:
 
 jobs:
   test-backend:
