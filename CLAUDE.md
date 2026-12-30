@@ -2,7 +2,7 @@
 
 ## Project
 
-Passive security audit tool for web domains. Non-intrusive scans → A-F score with detailed findings.
+Security audit tool for the public surface of a web domain. Scans → A-F score with detailed findings. No vulnerability is exploited, but some checks contact the target directly (`nmap`, `testssl.sh`, AXFR attempt).
 
 ## Architecture
 

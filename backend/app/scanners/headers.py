@@ -9,7 +9,7 @@ from app.scanners.base import BaseScanner, ScanResult, FindingData
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "SecurityScoreCard-Scanner/1.0 (passive security audit)"
+USER_AGENT = "SecurityScoreCard-Scanner/1.0 (security audit)"
 _CLIENT_DEFAULTS = {
     "follow_redirects": True,
     "timeout": 10,

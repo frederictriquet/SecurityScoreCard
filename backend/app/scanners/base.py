@@ -39,5 +39,5 @@ class BaseScanner(ABC):
 
     @abstractmethod
     async def scan(self, domain: str) -> ScanResult:
-        """Run the passive scan for the given domain."""
+        """Run the scan for the given domain."""
         ...
