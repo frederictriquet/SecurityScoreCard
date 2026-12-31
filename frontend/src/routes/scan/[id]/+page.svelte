@@ -1,53 +1,72 @@
 <script>
-  import { onMount, onDestroy } from 'svelte';
   import { goto } from '$app/navigation';
-  import { page } from '$app/stores';
-  import { getScan, createScan, rescanInPlace } from '$lib/api.js';
-  import ScoreGauge from '$lib/components/ScoreGauge.svelte';
-  import ModuleCard from '$lib/components/ModuleCard.svelte';
-  import ScanStatus from '$lib/components/ScanStatus.svelte';
-  import ScanHistory from '$lib/components/ScanHistory.svelte';
-  import { downloadPdf } from '$lib/exportPdf.js';
+  import { page } from '$app/state';
+  import { getScan, createScan, rescanInPlace } from '#lib/api.js';
+  import ScoreGauge from '#lib/components/ScoreGauge.svelte';
+  import ModuleCard from '#lib/components/ModuleCard.svelte';
+  import ScanStatus from '#lib/components/ScanStatus.svelte';
+  import ScanHistory from '#lib/components/ScanHistory.svelte';
+  import { downloadPdf } from '#lib/exportPdf.js';
 
-  let scan = null;
-  let error = '';
+  // Always replaced as a whole by the API response, never mutated.
+  let scan = $state.raw(null);
+  let error = $state('');
   let interval = null;
   let retries = 0;
   // Bumped on each completion so the history/diff panel re-fetches fresh data.
-  let historyKey = 0;
+  let historyKey = $state(0);
+  let allCollapsed = $state(false);
+  let collapseStates = $state({});
+  let rescanning = $state(false);
   const MAX_RETRIES = 3;
   const POLL_INTERVAL = 2000;
 
-  $: id = $page.params.id;
+  const id = $derived(page.params.id);
+
+  function startPolling() {
+    interval = setInterval(fetchScan, POLL_INTERVAL);
+  }
+
+  function stopPolling() {
+    clearInterval(interval);
+    interval = null;
+  }
 
   async function fetchScan() {
+    const requestedId = id;
     try {
-      scan = await getScan(id);
+      const result = await getScan(requestedId);
+      // The user moved to another scan while this request was in flight.
+      if (requestedId !== id) return;
+      scan = result;
       retries = 0;
       if (scan.status === 'completed' || scan.status === 'failed') {
-        clearInterval(interval);
-        interval = null;
+        stopPolling();
         historyKey++;
       }
     } catch (e) {
+      if (requestedId !== id) return;
       retries++;
       if (retries >= MAX_RETRIES) {
         error = `Could not reach the server (${e.message})`;
-        clearInterval(interval);
-        interval = null;
+        stopPolling();
       }
       // otherwise we retry silently on the next tick
     }
   }
 
-  onMount(() => {
-    fetchScan();
-    interval = setInterval(fetchScan, POLL_INTERVAL);
+  // SvelteKit reuses this component when navigating from one scan to another,
+  // so loading must follow the id rather than the component's mount.
+  $effect(() => {
+    scan = null;
+    error = '';
+    retries = 0;
+    allCollapsed = false;
+    collapseStates = {};
+    fetchScan(); // reads `id`, which makes this effect depend on it
+    startPolling();
+    return stopPolling;
   });
-
-  onDestroy(() => clearInterval(interval));
-
-  let rescanning = false;
 
   async function handleRescanNew() {
     if (!scan?.domain || rescanning) return;
@@ -69,7 +88,7 @@
       await rescanInPlace(scan.id);
       await fetchScan();
       if (interval === null) {
-        interval = setInterval(fetchScan, POLL_INTERVAL);
+        startPolling();
       }
     } catch (e) {
       error = e.message;
@@ -83,22 +102,19 @@
   // Display priority: running > pending > completed/failed
   const STATUS_PRIORITY = { running: 0, pending: 1, completed: 2, failed: 2 };
 
-  $: orderedModules = scan?.modules
+  const orderedModules = $derived(scan?.modules
     ? [...scan.modules].sort((a, b) => {
         const sp = (STATUS_PRIORITY[a.status] ?? 1) - (STATUS_PRIORITY[b.status] ?? 1);
         if (sp !== 0) return sp;
         return MODULE_ORDER.indexOf(a.name) - MODULE_ORDER.indexOf(b.name);
       })
-    : [];
+    : []);
 
-  $: completedModules = scan?.modules?.filter(
+  const completedModules = $derived(scan?.modules?.filter(
     m => m.status === 'completed' || m.status === 'failed'
-  ).length ?? 0;
-  $: totalModules = scan?.modules?.length ?? 0;
-  $: progressPct = totalModules > 0 ? Math.round((completedModules / totalModules) * 100) : 0;
-
-  let allCollapsed = false;
-  let collapseStates = {};
+  ).length ?? 0);
+  const totalModules = $derived(scan?.modules?.length ?? 0);
+  const progressPct = $derived(totalModules > 0 ? Math.round((completedModules / totalModules) * 100) : 0);
 
   function foldAll()   { allCollapsed = true;  collapseStates = Object.fromEntries(orderedModules.map(m => [m.id, true])); }
   function unfoldAll() { allCollapsed = false; collapseStates = Object.fromEntries(orderedModules.map(m => [m.id, false])); }
@@ -130,7 +146,7 @@
         <ScanStatus status={scan.status} />
         {#if scan.status === 'completed' || scan.status === 'failed'}
           <div class="rescan-group">
-            <button class="rescan-btn" on:click={handleRescanNew} disabled={rescanning} title="Create a new entry">
+            <button class="rescan-btn" onclick={handleRescanNew} disabled={rescanning} title="Create a new entry">
               {#if rescanning}
                 <span class="spinner"></span>
               {:else}
@@ -138,7 +154,7 @@
               {/if}
               New
             </button>
-            <button class="rescan-btn rescan-overwrite" on:click={handleRescanInPlace} disabled={rescanning} title="Overwrite this scan">
+            <button class="rescan-btn rescan-overwrite" onclick={handleRescanInPlace} disabled={rescanning} title="Overwrite this scan">
               Rescan
             </button>
           </div>
@@ -168,7 +184,7 @@
         <div class="legend-row"><span class="dot" style="background:#ef4444"></span> F — 0-59</div>
       </div>
       {#if scan.status === 'completed'}
-        <button class="export-btn" on:click={() => downloadPdf(scan)} title="Download PDF report">
+        <button class="export-btn" onclick={() => downloadPdf(scan)} title="Download PDF report">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           Export PDF
         </button>
@@ -180,8 +196,8 @@
     {/if}
 
     <div class="modules-toolbar">
-      <button class="fold-btn" on:click={foldAll} disabled={allCollapsed}>Collapse all</button>
-      <button class="fold-btn" on:click={unfoldAll} disabled={!allCollapsed}>Expand all</button>
+      <button class="fold-btn" onclick={foldAll} disabled={allCollapsed}>Collapse all</button>
+      <button class="fold-btn" onclick={unfoldAll} disabled={!allCollapsed}>Expand all</button>
     </div>
 
     <div class="modules">

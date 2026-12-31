@@ -24,7 +24,7 @@ backend/          → FastAPI + SQLAlchemy async + aiosqlite (Python 3.12)
       reputation.py   → AbuseIPDB / Spamhaus
       subdomains.py   → crt.sh, takeover detection
       leaks.py        → HaveIBeenPwned
-frontend/         → SvelteKit 5 (static build via adapter-static) + nginx
+frontend/         → SvelteKit 3 / Svelte 5 (static build via adapter-static) + nginx
 docker-compose.yml → 2 services: backend + frontend (port 80)
 dev.sh            → Helper script (up/down/build/restart/logs/ps)
 ```
@@ -77,6 +77,7 @@ The orchestrator (`orchestrator.py`) calls each scanner and aggregates the resul
 |----------|-------------|----------|
 | `ABUSEIPDB_API_KEY` | AbuseIPDB API key | No (Spamhaus fallback) |
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No (keyless requests work) |
+| `HIBP_API_KEY` | Have I Been Pwned API key; the scanned domain must be verified in the HIBP account | No (without it, the Leaks module is excluded from the score) |
 
 ## Roadmap
 

@@ -22,7 +22,7 @@ class FindingData:
 
 @dataclass
 class ScanResult:
-    score: int
+    score: int | None  # None: nothing could be verified, excluded from the global score
     findings: list[FindingData] = field(default_factory=list)
 
     @classmethod

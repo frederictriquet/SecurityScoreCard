@@ -15,7 +15,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 | **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers, technology detection (CMS, frameworks) | `httpx`, HTML parser, regexes |
 | **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key. Domain: SURBL, URIBL, PhishTank | API / DNS |
 | **Subdomains** | Certificate Transparency (crt.sh), takeover detection | HTTPS / DNS |
-| **Leaks (HIBP)** | Data breaches associated with the domain | HaveIBeenPwned API |
+| **Leaks (HIBP)** | Data breaches containing email addresses of the domain (needs an API key) | HaveIBeenPwned API |
 | **Ports & WHOIS** | Top 100 ports, dangerous port detection, service identification, WHOIS age/registrar | `nmap`, `python-whois` |
 
 ## How It Works
@@ -48,6 +48,8 @@ The global score is the weighted average of the modules:
 
 Grades: A from 90, B from 80, C from 70, D from 60, F below 60. A module that crashes scores 0.
 
+A module that could not verify anything has no score (shown as `—`) and is excluded from the average: the weights of the other modules are rescaled. This currently applies to the Leaks module only, for example when no HIBP key is configured.
+
 ### History and export
 
 Submitting a domain again adds a scan to its history. The scan page shows the score change since the previous scan and the findings that appeared or were resolved. From that page, a scan can be re-run either as a new history entry or in place, which overwrites its results. Reports can be exported as PDF.
@@ -60,7 +62,9 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 
 ### Known limitations
 
-- **Leaks (HIBP)**: this module currently checks nothing. The API requires a key that the code does not send, so the module reports an info finding and keeps its score of 100.
+- **Leaks (HIBP)**: breaches are checked only if `HIBP_API_KEY` is set and the scanned domain is verified in the [HIBP dashboard](https://haveibeenpwned.com/Dashboard#Domains) of the account that owns the key. Otherwise, or if HIBP cannot be reached, the module reports an info finding and is excluded from the score.
+- **Leaks (HIBP), oversized domains**: when a domain exceeds the HIBP subscription, the API may return only part of its breaches without saying so, and the module score can be too high.
+- **Leaks (HIBP), sensitive breaches**: HIBP includes breaches it flags as sensitive in domain searches. Their names can appear in the findings, which anyone with access to the application can read.
 - **MX checks**: STARTTLS and the MX certificate need outbound port 25. If it is blocked, the result is indeterminate and does not affect the score.
 - **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
 - **Subdomain takeover**: at most 30 subdomains are probed per scan.
@@ -68,7 +72,7 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 ## Stack
 
 - **Backend**: Python 3.12 — FastAPI + SQLAlchemy async + aiosqlite (SQLite)
-- **Frontend**: SvelteKit 5 (static build via `adapter-static`) + nginx
+- **Frontend**: SvelteKit 3 / Svelte 5 (static build via `adapter-static`) + nginx
 - **Infra**: Docker Compose (2 services: backend + frontend)
 - **CI/CD**: GitHub Actions → GHCR
 
@@ -153,6 +157,7 @@ npm run dev   # http://localhost:5173
 |----------|-------------|----------|
 | `ABUSEIPDB_API_KEY` | AbuseIPDB API key (free tier) | No — falls back to Spamhaus DNS |
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No — works without a key |
+| `HIBP_API_KEY` | [Have I Been Pwned API key](https://haveibeenpwned.com/Dashboard#ApiKey) (paid subscription). Each scanned domain must also be verified in the HIBP account | No — without it, the Leaks module is excluded from the score |
 
 ## Architecture
 

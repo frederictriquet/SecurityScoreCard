@@ -1,8 +1,8 @@
 <script>
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { createScan, listScans, deleteScan } from '$lib/api.js';
-  import ScanStatus from '$lib/components/ScanStatus.svelte';
+  import { createScan, listScans, deleteScan } from '#lib/api.js';
+  import ScanStatus from '#lib/components/ScanStatus.svelte';
 
   let domain = '';
   let scans = [];

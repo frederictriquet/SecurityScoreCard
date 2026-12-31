@@ -45,7 +45,7 @@ SecurityScoreCard/
 │   │           ├── FindingRow.svelte
 │   │           └── ScanStatus.svelte
 │   ├── package.json
-│   ├── svelte.config.js
+│   ├── vite.config.js            # Vite + SvelteKit config (adapter-static)
 │   └── Dockerfile
 │
 ├── nginx/

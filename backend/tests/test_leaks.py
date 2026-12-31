@@ -1,12 +1,14 @@
 """Tests for app.scanners.leaks — LeaksScanner, HIBP API."""
 
-import pytest
-from unittest.mock import patch, AsyncMock
+import logging
 
 import httpx
+import pytest
+import respx
 
-from app.scanners.leaks import LeaksScanner, HIBP_URL
-from app.scanners.base import FindingData
+from app.scanners.leaks import LeaksScanner
+
+HIBP_ENDPOINT = "https://haveibeenpwned.com/api/v3/breachedDomain/example.com"
 
 
 @pytest.fixture
@@ -14,9 +16,29 @@ def scanner():
     return LeaksScanner()
 
 
-# ===================================================================
-# Scanner metadata
-# ===================================================================
+@pytest.fixture(autouse=True)
+def _api_key(monkeypatch):
+    monkeypatch.setenv("HIBP_API_KEY", "test-hibp-key")
+
+
+async def scan_with(scanner, **mock):
+    """Scan example.com with HIBP answering as described by ``mock``."""
+    with respx.mock:
+        route = respx.get(HIBP_ENDPOINT).mock(**mock)
+        result = await scanner.scan("example.com")
+    return result, route
+
+
+def breaches(count):
+    """HIBP response with ``count`` distinct breaches, all shared by two aliases."""
+    names = [f"Breach{i:02d}" for i in range(count)]
+    return httpx.Response(200, json={"alice.private": names, "bob.private": names[::-1]})
+
+
+def assert_unverified(result):
+    assert result.score is None
+    assert [f.severity for f in result.findings] == ["info"]
+    assert result.findings[0].description
 
 
 class TestLeaksScannerMeta:
@@ -26,233 +48,130 @@ class TestLeaksScannerMeta:
     def test_weight(self, scanner):
         assert scanner.weight == 0.10
 
-    def test_hibp_url_template(self):
-        assert "{domain}" in HIBP_URL
 
+class TestApiKey:
+    @pytest.mark.parametrize("value", [None, "", "  "])
+    async def test_without_key_no_request_is_sent(self, scanner, monkeypatch, value):
+        if value is None:
+            monkeypatch.delenv("HIBP_API_KEY")
+        else:
+            monkeypatch.setenv("HIBP_API_KEY", value)
 
-# ===================================================================
-# Full scan — HIBP responses
-# ===================================================================
-
-
-class TestLeaksScan:
-    async def test_no_breaches_404(self, scanner):
-        import respx
-
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(404))
-
+        with respx.mock(assert_all_called=False) as router:
             result = await scanner.scan("example.com")
+            assert router.calls.call_count == 0
+
+        assert_unverified(result)
+        assert "HIBP_API_KEY" in result.findings[0].remediation
+
+    async def test_key_is_read_at_scan_time_and_sent(self, scanner, monkeypatch):
+        monkeypatch.setenv("HIBP_API_KEY", "another-key\n")
+        _, route = await scan_with(scanner, return_value=httpx.Response(404))
+        headers = route.calls.last.request.headers
+        assert headers["hibp-api-key"] == "another-key"
+        assert headers["user-agent"].startswith("SecurityScoreCard")
+
+    async def test_invalid_key_characters_do_not_expose_the_key(
+        self, scanner, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("HIBP_API_KEY", "secret-é-key")
+        with respx.mock(assert_all_called=False), caplog.at_level(logging.DEBUG):
+            result = await scanner.scan("example.com")
+        assert_unverified(result)
+        assert "secret" not in f"{result} {caplog.text}"
+
+
+class TestNothingFound:
+    @pytest.mark.parametrize("response", [
+        httpx.Response(404),
+        httpx.Response(200, json={}),
+    ], ids=["404", "empty object"])
+    async def test_full_score(self, scanner, response):
+        result, _ = await scan_with(scanner, return_value=response)
         assert result.score == 100
-        assert len(result.findings) == 0
+        assert result.findings == []
 
-    async def test_domain_not_supported_400(self, scanner):
-        import respx
 
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(400))
+class TestIndeterminate:
+    @pytest.mark.parametrize("status, expected", [
+        (400, "unsupported domain"),
+        (401, "key rejected"),
+        (403, "not verified"),
+        (429, "rate limit"),
+        (302, "302"),
+        (503, "503"),
+    ])
+    async def test_status_code(self, scanner, caplog, status, expected):
+        result, _ = await scan_with(scanner, return_value=httpx.Response(status))
+        assert_unverified(result)
+        assert expected in result.findings[0].title
+        assert [r.levelname for r in caplog.records if r.name == "app.scanners.leaks"] == ["WARNING"]
 
-            result = await scanner.scan("example.com")
+    @pytest.mark.parametrize("error", [
+        httpx.ConnectError("refused"),
+        httpx.ReadTimeout("timeout"),
+    ])
+    async def test_network_error(self, scanner, caplog, error):
+        result, _ = await scan_with(scanner, side_effect=error)
+        assert_unverified(result)
+        assert "connection error" in result.findings[0].title
+        assert type(error).__name__ in caplog.text
+
+    @pytest.mark.parametrize("payload", [
+        ["alice.private"],
+        None,
+        {"alice.private": "Adobe"},
+        {"alice.private": [{"Name": "Adobe"}]},
+        {"alice.private": None},
+    ])
+    async def test_unexpected_json_shape(self, scanner, caplog, payload):
+        result, _ = await scan_with(scanner, return_value=httpx.Response(200, json=payload))
+        assert_unverified(result)
+        assert "unreadable HIBP response" in caplog.text
+        assert "alice.private" not in f"{result} {caplog.text}"
+
+
+class TestBreaches:
+    @pytest.mark.parametrize("count, severity, score", [
+        (1, "low", 95),
+        (2, "low", 95),
+        (3, "medium", 90),
+        (5, "medium", 90),
+        (6, "high", 80),
+        (10, "high", 80),
+        (11, "critical", 70),
+    ])
+    async def test_severity_follows_distinct_breaches(self, scanner, count, severity, score):
+        result, _ = await scan_with(scanner, return_value=breaches(count))
         assert len(result.findings) == 1
-        assert result.findings[0].severity == "info"
-        assert "unsupported" in result.findings[0].title.lower()
+        finding = result.findings[0]
+        assert finding.severity == severity
+        assert finding.title.startswith(f"{count} known breach")
+        assert "multi-factor" in finding.remediation
+        assert result.score == score
 
-    async def test_unexpected_status_code(self, scanner):
-        import respx
-
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(503))
-
-            result = await scanner.scan("example.com")
-        assert len(result.findings) == 1
-        assert result.findings[0].severity == "info"
-        assert "503" in result.findings[0].title
-
-    async def test_empty_breaches_dict(self, scanner):
-        import respx
-
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json={}))
-
-            result = await scanner.scan("example.com")
-        assert result.score == 100
-        assert len(result.findings) == 0
-
-    async def test_1_breach_low_severity(self, scanner):
-        import respx
-
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json={
-                "BreachA": ["user1@example.com"],
-            }))
-
-            result = await scanner.scan("example.com")
-        assert len(result.findings) == 1
+    async def test_many_aliases_sharing_one_breach_count_once(self, scanner):
+        payload = {f"user{i}": ["Adobe"] for i in range(20)}
+        result, _ = await scan_with(scanner, return_value=httpx.Response(200, json=payload))
         assert result.findings[0].severity == "low"
-        assert "1 known breach" in result.findings[0].title
+        assert result.findings[0].title.startswith("1 known breach")
 
-    async def test_2_breaches_low_severity(self, scanner):
-        import respx
+    async def test_at_most_five_sorted_names(self, scanner):
+        payload = {"a": ["Gawker", "Adobe", "Zynga"], "b": ["Dropbox", "Canva", "LinkedIn"]}
+        result, _ = await scan_with(scanner, return_value=httpx.Response(200, json=payload))
+        description = result.findings[0].description
+        assert "Adobe, Canva, Dropbox, Gawker, LinkedIn and others." in description
+        assert "Zynga" not in description
 
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json={
-                "BreachA": ["u1"],
-                "BreachB": ["u2"],
-            }))
+    async def test_five_names_are_all_listed(self, scanner):
+        result, _ = await scan_with(scanner, return_value=breaches(5))
+        description = result.findings[0].description
+        assert "Breach04." in description
+        assert "and others" not in description
 
-            result = await scanner.scan("example.com")
-        assert result.findings[0].severity == "low"  # 2 <= 2
-
-    async def test_3_breaches_medium_severity(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(3)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        assert result.findings[0].severity == "medium"
-
-    async def test_5_breaches_medium_severity(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(5)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        assert result.findings[0].severity == "medium"  # 5 is not > 5
-
-    async def test_6_breaches_high_severity(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(6)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        assert result.findings[0].severity == "high"
-
-    async def test_10_breaches_high_severity(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(10)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        assert result.findings[0].severity == "high"  # 10 is not > 10
-
-    async def test_11_breaches_critical_severity(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(11)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        assert result.findings[0].severity == "critical"
-        assert "11 known breach" in result.findings[0].title
-
-    async def test_breach_names_in_description(self, scanner):
-        import respx
-
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json={
-                "Adobe": ["u1"],
-                "LinkedIn": ["u2"],
-                "Dropbox": ["u3"],
-            }))
-
-            result = await scanner.scan("example.com")
-        desc = result.findings[0].description
-        # At least some breach names must appear
-        assert any(name in desc for name in ["Adobe", "LinkedIn", "Dropbox"])
-
-    async def test_more_than_5_breaches_shows_et_dautres(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(7)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        assert "and others" in result.findings[0].description
-
-    async def test_exactly_5_breaches_no_et_dautres(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(5)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        assert "and others" not in result.findings[0].description
-
-    async def test_connection_error(self, scanner):
-        import respx
-
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(side_effect=httpx.ConnectError("timeout"))
-
-            result = await scanner.scan("example.com")
-        assert len(result.findings) == 1
-        assert result.findings[0].severity == "info"
-        assert "connection error" in result.findings[0].title.lower()
-
-    async def test_score_deduction_for_breaches(self, scanner):
-        import respx
-
-        breaches = {f"Breach{i}": [f"u{i}"] for i in range(3)}
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json=breaches))
-
-            result = await scanner.scan("example.com")
-        # 3 breaches → medium → -10 → score = 90
-        assert result.score == 90
-
-    async def test_remediation_present(self, scanner):
-        import respx
-
-        with respx.mock:
-            respx.get(
-                "https://haveibeenpwned.com/api/v3/breacheddomain/example.com"
-            ).mock(return_value=httpx.Response(200, json={
-                "BreachA": ["u1"],
-            }))
-
-            result = await scanner.scan("example.com")
-        assert result.findings[0].remediation is not None
-        assert "multi-factor" in result.findings[0].remediation
+    async def test_aliases_are_never_exposed(self, scanner, caplog):
+        with caplog.at_level(logging.DEBUG):
+            result, _ = await scan_with(scanner, return_value=breaches(6))
+        exposed = f"{result} {caplog.text}"
+        assert "alice.private" not in exposed
+        assert "bob.private" not in exposed
