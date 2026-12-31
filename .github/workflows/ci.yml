@@ -10,6 +10,8 @@ on:
   schedule:
     - cron: "17 4 * * *" # daily, UTC; off the hour to avoid GitHub's peak load
   workflow_dispatch:
+  # Called by the Release workflow for tags pushed by hand.
+  workflow_call:
 
 jobs:
   test-backend:
