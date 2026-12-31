@@ -50,10 +50,10 @@
   // Re-load whenever the scan changes or the parent signals completion.
   $: scanId, domain, refreshKey, load();
 
-  // Per-scan delta vs the chronologically previous scan (history is sorted
-  // most-recent-first, so the previous scan is the next item in the list).
+  // Per-scan delta vs the previous completed scan, like the diff of the API
+  // (history is sorted most-recent-first, so earlier scans come next).
   $: deltas = history.map((s, i) => {
-    const prev = history[i + 1];
+    const prev = history.slice(i + 1).find(p => p.status === 'completed');
     if (!prev || s.score == null || prev.score == null) return null;
     return s.score - prev.score;
   });
@@ -80,7 +80,7 @@
         {#if diff.grade_change}
           <span class="grade-change">grade {diff.grade_change.replace('->', ' → ')}</span>
         {/if}
-        <span class="vs">vs previous scan</span>
+        <span class="vs">vs previous completed scan</span>
       </p>
     {/if}
 

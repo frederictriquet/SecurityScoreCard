@@ -103,12 +103,14 @@ async def scan_diff(
     against: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Diff a scan against the previous scan of the same domain.
+    """Diff a scan against the previous completed scan of the same domain.
 
-    By default compares with the immediately preceding scan of the domain; pass
-    ``against=<scan_id>`` to compare with a specific earlier scan. Reports the
-    findings that appeared (new) and disappeared (resolved), and the score/grade
-    variation. With no previous scan, the diff is empty and the deltas absent.
+    By default compares with the latest completed scan that precedes it; pass
+    ``against=<scan_id>`` to compare with a specific scan, whatever its status.
+    Reports the findings that appeared (new) and disappeared (resolved), and the
+    score/grade variation. With no such scan, the diff is empty and the deltas
+    absent. So is the default diff of a scan that is not completed: what it did
+    not check would be reported as resolved.
     """
     result = await db.execute(
         select(Scan).options(SCAN_WITH_MODULES).where(Scan.id == scan_id)
@@ -117,6 +119,7 @@ async def scan_diff(
     if scan is None:
         raise HTTPException(status_code=404, detail="Scan not found")
 
+    previous = None
     if against is not None:
         result = await db.execute(
             select(Scan).options(SCAN_WITH_MODULES).where(Scan.id == against)
@@ -124,12 +127,13 @@ async def scan_diff(
         previous = result.scalar_one_or_none()
         if previous is None:
             raise HTTPException(status_code=404, detail="Comparison scan not found")
-    else:
+    elif scan.status == "completed":
         result = await db.execute(
             select(Scan)
             .options(SCAN_WITH_MODULES)
             .where(
                 Scan.domain == scan.domain,
+                Scan.status == "completed",
                 Scan.created_at < scan.created_at,
             )
             .order_by(Scan.created_at.desc())
@@ -138,7 +142,7 @@ async def scan_diff(
         previous = result.scalar_one_or_none()
 
     if previous is None:
-        # Single scan / no earlier scan: nothing to compare against.
+        # Nothing to compare, or nothing to compare against.
         return ScanComparison(scan_id=scan.id)
 
     current_refs = _finding_refs(scan)

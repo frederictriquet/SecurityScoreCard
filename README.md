@@ -52,7 +52,7 @@ A module that could not verify anything has no score (shown as `—`) and is exc
 
 ### History and export
 
-Submitting a domain again adds a scan to its history. The scan page shows the score change since the previous scan and the findings that appeared or were resolved. From that page, a scan can be re-run either as a new history entry or in place, which overwrites its results. Reports can be exported as PDF.
+Submitting a domain again adds a scan to its history. The scan page shows the score change since the previous completed scan and the findings that appeared or were resolved. From that page, a scan can be re-run either as a new history entry or in place, which overwrites its results. Reports can be exported as PDF.
 
 ### Scheduled scans and alerts
 

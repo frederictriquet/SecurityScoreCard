@@ -1205,14 +1205,69 @@ class TestScanDiff:
         from datetime import datetime, timezone
 
         base = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        await _insert_scan(
+        failed_id = await _insert_scan(
             domain="example.com", created_at=base, status="failed", score=None
         )
         current_id = await _insert_scan(
-            domain="example.com", created_at=base.replace(day=2), status="failed",
-            score=None,
+            domain="example.com", created_at=base.replace(day=2), score=80,
         )
-        resp = await client.get(f"/api/scans/{current_id}/diff")
+        resp = await client.get(
+            f"/api/scans/{current_id}/diff", params={"against": failed_id}
+        )
         data = resp.json()
-        assert data["previous_scan"] is not None
+        assert data["previous_scan"]["id"] == failed_id
         assert data["score_delta"] is None
+
+    @pytest.mark.parametrize("status", ["pending", "running", "failed"])
+    async def test_default_diff_skips_scans_that_did_not_complete(self, client, status):
+        from datetime import datetime, timezone
+
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        completed_id = await _insert_scan(
+            domain="example.com",
+            created_at=base,
+            score=60,
+            grade="D",
+            findings=[("dns", "medium", "No DMARC")],
+        )
+        await _insert_scan(
+            domain="example.com",
+            created_at=base.replace(day=2),
+            status=status,
+            findings=[("tls", "info", "Partial result")],
+        )
+        current_id = await _insert_scan(
+            domain="example.com",
+            created_at=base.replace(day=3),
+            score=80,
+            grade="B",
+            findings=[("dns", "medium", "No DMARC")],
+        )
+
+        data = (await client.get(f"/api/scans/{current_id}/diff")).json()
+        assert data["previous_scan"]["id"] == completed_id
+        assert data["score_delta"] == 20
+        assert data["grade_change"] == "D->B"
+        assert data["new_findings"] == []
+        assert data["resolved_findings"] == []
+
+    async def test_default_diff_of_a_failed_scan_is_empty(self, client):
+        """Findings it had no time to look for must not be reported as resolved."""
+        from datetime import datetime, timezone
+
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        await _insert_scan(
+            domain="example.com",
+            created_at=base,
+            score=60,
+            grade="D",
+            findings=[("dns", "medium", "No DMARC")],
+        )
+        failed_id = await _insert_scan(
+            domain="example.com", created_at=base.replace(day=2), status="failed"
+        )
+
+        data = (await client.get(f"/api/scans/{failed_id}/diff")).json()
+        assert data["previous_scan"] is None
+        assert data["new_findings"] == []
+        assert data["resolved_findings"] == []

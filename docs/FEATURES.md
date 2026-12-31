@@ -254,7 +254,7 @@ Beyond raw checks: added value in presentation, tracking, and exploitation of re
 
 | # | Feature | Status | Notes |
 |---|---------|--------|-------|
-| 13.1 | Historical comparison | [x] | `GET /api/scans/history?domain=` (sorted history) + `GET /api/scans/{id}/diff` (findings appeared/resolved, score/grade delta). Timeline + diff shown on `routes/scan/[id]` via `ScanHistory.svelte` |
+| 13.1 | Historical comparison | [x] | `GET /api/scans/history?domain=` (sorted history) + `GET /api/scans/{id}/diff` (findings appeared/resolved, score/grade delta, against the previous completed scan by default). Timeline + diff shown on `routes/scan/[id]` via `ScanHistory.svelte` |
 | 13.2 | Export / PDF report | [x] | `frontend/src/lib/exportPdf.js` (jspdf-autotable), used in `routes/scan/[id]/+page.svelte` |
 | 13.3 | Actionable remediation | [x] | `remediation` field present in `models.py`/`schemas.py` and populated in all scanners |
 | 13.4 | Public API / batch scan | [ ] | Endpoint to scan multiple domains (CI, domain fleet) |
