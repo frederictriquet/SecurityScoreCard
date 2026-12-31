@@ -19,9 +19,10 @@ os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_test_db.name}"
 # A test run must never post to the webhook of the developer's own environment.
 os.environ.pop("ALERT_WEBHOOK_URL", None)
 
-# Nor send requests to Google or URLhaus with the developer's own keys.
+# Nor send requests to Google, URLhaus or VirusTotal with the developer's own keys.
 os.environ.pop("GOOGLE_SAFE_BROWSING_API_KEY", None)
 os.environ.pop("URLHAUS_AUTH_KEY", None)
+os.environ.pop("VIRUSTOTAL_API_KEY", None)
 
 import pytest
 from unittest.mock import AsyncMock
@@ -40,6 +41,7 @@ _db.AsyncSessionLocal = _db.async_sessionmaker(_db.engine, expire_on_commit=Fals
 
 # The orchestrator imports AsyncSessionLocal at the top level: patch the reference
 from app.scanners import orchestrator as _orch
+from app.scanners import reputation as _reputation
 
 _orch.AsyncSessionLocal = _db.AsyncSessionLocal
 
@@ -83,6 +85,17 @@ async def isolated_db():
     finally:
         await engine.dispose()
         os.unlink(db_file.name)
+
+
+# ---------------------------------------------------------------------------
+# VirusTotal quota
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def unused_virustotal_quota():
+    """The requests are counted for the whole process: start each test from zero."""
+    _reputation._virustotal_requests.clear()
 
 
 # ---------------------------------------------------------------------------

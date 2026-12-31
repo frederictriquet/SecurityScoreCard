@@ -62,7 +62,7 @@ def _no_external_io():
     The mocked DNS resolver only covers the dns scanner module: the SMTP
     STARTTLS and open relay probes (real DNS lookups + outbound port-25
     connections), the
-    SURBL/URIBL, PhishTank and URLhaus reputation lookups and the
+    SURBL/URIBL, PhishTank, URLhaus and VirusTotal reputation lookups and the
     hstspreload.org API call would otherwise hit the real network. Each is forced to its
     indeterminate / no-op outcome so the suite passes with the network
     unplugged.
@@ -78,6 +78,7 @@ def _no_external_io():
         patch("app.scanners.reputation._check_surbl_uribl", new_callable=AsyncMock),
         patch("app.scanners.reputation._check_phishtank", new_callable=AsyncMock),
         patch("app.scanners.reputation._check_urlhaus", new_callable=AsyncMock),
+        patch("app.scanners.reputation._check_virustotal", new_callable=AsyncMock),
         patch(
             "app.scanners.tls._check_hsts_preload",
             new_callable=AsyncMock,

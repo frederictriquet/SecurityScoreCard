@@ -92,6 +92,17 @@ Steps:
 
 A failure on one host does not hide the listing of the other.
 
+**VirusTotal** (check 7.7): the registrable domain is looked up with the [domain report](https://docs.virustotal.com/reference/domain-info) of the VirusTotal API (`VIRUSTOTAL_API_KEY` required). The result depends on the number of engines counted as `malicious` in `last_analysis_stats`:
+
+| Answer | Result |
+|--------|--------|
+| At least 2 engines | Medium finding |
+| 0 or 1 engine, or unknown domain (404) | Nothing |
+| No key (no request is sent) | Nothing, logged at debug level |
+| Quota reached, network error, timeout, any other status, unreadable body | "Undetermined" info finding and a warning, score unchanged |
+
+At most 4 requests are sent in any 60 seconds, all scans of the process together. Beyond that, the check neither waits nor sends a request: its result is undetermined. The count is kept in memory, so it restarts from zero with the backend. The daily quota is not counted: VirusTotal answers 429 once it is exhausted.
+
 **Network operator and country** (check 10.5): each public IP gives one info finding, built from the TXT records of [Team Cymru](https://www.team-cymru.com/ip-asn-mapping) (free, no key):
 
 1. `<reversed IPv4>.origin.asn.cymru.com` or `<reversed IPv6 nibbles>.origin6.asn.cymru.com` gives the numbers of the networks (ASN) that announce the address and the country of its block. If several blocks contain the address, only the smallest one counts.

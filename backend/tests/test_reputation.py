@@ -1,5 +1,6 @@
 """Tests for app.scanners.reputation — ReputationScanner, AbuseIPDB, Spamhaus."""
 
+import asyncio
 import json
 import logging
 
@@ -28,6 +29,7 @@ from app.scanners.reputation import (
     PHISHTANK_URL,
     SAFE_BROWSING_URL,
     URLHAUS_URL,
+    VIRUSTOTAL_URL,
 )
 from app.scanners.base import FindingData
 from tests.conftest import FakeDnsAnswer, FakeTxtRecord
@@ -76,6 +78,13 @@ def dns_zone(monkeypatch, queries):
 def urlhaus():
     """No URLhaus check, whether a key is set or not. Its own tests override this fixture."""
     with patch("app.scanners.reputation._check_urlhaus", new_callable=AsyncMock):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def virustotal():
+    """No VirusTotal check, whether a key is set or not. Its own tests override this fixture."""
+    with patch("app.scanners.reputation._check_virustotal", new_callable=AsyncMock):
         yield
 
 
@@ -1271,3 +1280,179 @@ class TestUrlhaus:
 
         assert result.score == 80
         assert [f.severity for f in result.findings] == ["high", "info"]
+
+
+# ===================================================================
+# VirusTotal (check 7.7) — end-to-end through ReputationScanner.scan,
+# HTTP mocked with respx
+# ===================================================================
+
+
+VIRUSTOTAL_KEY = "s3cr3t-virustotal-key"
+
+
+def _virustotal_report(malicious):
+    stats = {
+        "harmless": 60, "malicious": malicious, "suspicious": 1, "timeout": 0, "undetected": 30,
+    }
+    return httpx.Response(200, json={
+        "data": {"type": "domain", "attributes": {"last_analysis_stats": stats}}
+    })
+
+
+class TestVirusTotal:
+    @pytest.fixture(autouse=True)
+    def virustotal(self, monkeypatch):
+        """A keyed scan of a domain that every other check finds clean.
+
+        Yields the VirusTotal route, where no engine flags the domain by default.
+        """
+        monkeypatch.setenv("VIRUSTOTAL_API_KEY", VIRUSTOTAL_KEY)
+        monkeypatch.delenv("ABUSEIPDB_API_KEY", raising=False)
+        monkeypatch.delenv("PHISHTANK_API_KEY", raising=False)
+        unknown = socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        with (
+            respx.mock(assert_all_called=False) as router,
+            patch("app.scanners.reputation._resolve_ips", return_value=["192.0.2.1"]),
+            patch("app.scanners.reputation.socket.gethostbyname", side_effect=unknown),
+        ):
+            router.post(PHISHTANK_URL).mock(return_value=_phishtank_response(False))
+            yield router.get(url__startswith=VIRUSTOTAL_URL).mock(
+                return_value=_virustotal_report(0)
+            )
+
+    async def test_two_engines_yield_a_medium_finding(self, scanner, virustotal, caplog):
+        virustotal.mock(return_value=_virustotal_report(2))
+
+        result = await scanner.scan("example.com")
+
+        [finding] = result.findings
+        assert (result.score, finding.severity) == (90, "medium")
+        assert "VirusTotal" in finding.title
+        assert "2 security engines classified example.com as malicious" in finding.description
+        assert finding.remediation
+        assert json.loads(finding.raw_data or "") == {
+            "domain": "example.com",
+            "last_analysis_stats": {
+                "harmless": 60, "malicious": 2, "suspicious": 1, "timeout": 0, "undetected": 30,
+            },
+        }
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize("answer", [
+        _virustotal_report(0),
+        _virustotal_report(1),
+        httpx.Response(404, json={"error": {"code": "NotFoundError"}}),
+    ])
+    async def test_fewer_engines_or_unknown_domain_yield_nothing(
+        self, scanner, virustotal, caplog, answer
+    ):
+        virustotal.mock(return_value=answer)
+
+        result = await scanner.scan("example.com")
+
+        assert virustotal.call_count == 1
+        assert (result.score, result.findings) == (100, [])
+        assert caplog.messages == []
+
+    async def test_registrable_domain_is_queried_with_the_key_in_a_header(
+        self, scanner, virustotal
+    ):
+        await scanner.scan("mail.example.co.uk")
+
+        [call] = virustotal.calls
+        assert str(call.request.url) == "https://www.virustotal.com/api/v3/domains/example.co.uk"
+        assert call.request.headers["x-apikey"] == VIRUSTOTAL_KEY
+
+    async def test_runs_when_the_domain_has_no_address(self, scanner, virustotal):
+        virustotal.mock(return_value=_virustotal_report(5))
+
+        with patch("app.scanners.reputation._resolve_ips", return_value=[]):
+            result = await scanner.scan("example.com")
+
+        assert result.score == 90
+        assert [f.severity for f in result.findings] == ["medium", "info"]
+
+    @pytest.mark.parametrize("key", [None, "", " \n"])
+    async def test_without_key_nothing_is_sent(
+        self, scanner, virustotal, monkeypatch, caplog, key
+    ):
+        if key is None:
+            monkeypatch.delenv("VIRUSTOTAL_API_KEY")
+        else:
+            monkeypatch.setenv("VIRUSTOTAL_API_KEY", key)
+
+        with caplog.at_level(logging.DEBUG, logger="app.scanners.reputation"):
+            result = await scanner.scan("example.com")
+
+        assert not virustotal.called
+        assert (result.score, result.findings) == (100, [])
+        [record] = [r for r in caplog.records if "VirusTotal" in r.getMessage()]
+        assert record.levelno == logging.DEBUG
+        assert "VIRUSTOTAL_API_KEY is not set" in record.getMessage()
+
+    @pytest.mark.parametrize("answer, cause", [
+        ({"side_effect": httpx.ConnectError("All connection attempts failed")}, "ConnectError"),
+        ({"side_effect": httpx.ReadTimeout("")}, "ReadTimeout"),
+        # What httpx raises for a key that cannot be sent: the message quotes it
+        ({"side_effect": httpx.LocalProtocolError(f"Illegal header value b'{VIRUSTOTAL_KEY}'")},
+         "LocalProtocolError"),
+        ({"return_value": httpx.Response(401, json={"error": {"code": "WrongCredentialsError"}})},
+         "HTTP 401"),
+        ({"return_value": httpx.Response(403, json={"error": {"code": "ForbiddenError"}})},
+         "HTTP 403"),
+        ({"return_value": httpx.Response(429, json={"error": {"code": "QuotaExceededError"}})},
+         "HTTP 429"),
+        ({"return_value": httpx.Response(503)}, "HTTP 503"),
+        ({"return_value": httpx.Response(200, text="<html>maintenance</html>")}, "unreadable"),
+        ({"return_value": httpx.Response(200, content=b"\xff\xfe\xff")}, "unreadable"),
+        ({"return_value": httpx.Response(200, json=["data"])}, "unreadable"),
+        ({"return_value": httpx.Response(200, json={"data": {"attributes": {}}})}, "unreadable"),
+        ({"return_value": httpx.Response(200, json={"data": {"attributes": {
+            "last_analysis_stats": {"harmless": 3}}}})}, "unreadable"),
+        ({"return_value": _virustotal_report("2")}, "unreadable"),
+        ({"return_value": _virustotal_report(None)}, "unreadable"),
+    ])
+    async def test_failure_is_reported_without_the_key_and_keeps_the_score(
+        self, scanner, virustotal, caplog, answer, cause
+    ):
+        virustotal.mock(**answer)
+
+        with caplog.at_level(logging.DEBUG):  # every logger, httpx included
+            result = await scanner.scan("example.com")
+
+        [finding] = result.findings
+        assert (result.score, finding.severity) == (100, "info")
+        assert "undetermined" in finding.title
+        assert cause in finding.description
+        [record] = [r for r in caplog.records if "VirusTotal" in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert "example.com" in record.getMessage()
+        assert cause in record.getMessage()
+        assert VIRUSTOTAL_KEY not in caplog.text + repr(finding)
+
+    async def test_fifth_scan_of_the_same_minute_sends_nothing(
+        self, scanner, virustotal, monkeypatch, caplog
+    ):
+        now = 1000.0
+        monkeypatch.setattr("app.scanners.reputation.monotonic", lambda: now)
+        # Concurrent scans, each with its own scanner, share the quota
+        results = await asyncio.gather(
+            *(ReputationScanner().scan(f"example{i}.com") for i in range(4))
+        )
+        assert virustotal.call_count == 4
+        assert [r.findings for r in results] == [[]] * 4
+
+        now += 59.9
+        result = await scanner.scan("example.com")
+
+        [finding] = result.findings
+        assert virustotal.call_count == 4
+        assert (result.score, finding.severity) == (100, "info")
+        assert "undetermined" in finding.title
+        assert "limit of 4 requests per minute" in finding.description
+        assert "limit of 4 requests per minute" in caplog.text
+
+        now += 0.1  # the first requests leave the window
+        assert (await scanner.scan("example.com")).findings == []
+        assert virustotal.call_count == 5

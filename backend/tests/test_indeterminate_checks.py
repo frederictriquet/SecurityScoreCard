@@ -436,6 +436,16 @@ class TestReputation:
              "URLHAUS_AUTH_KEY is not set"],
         )
 
+    async def test_virustotal_quota_exceeded(self, monkeypatch):
+        monkeypatch.setenv("VIRUSTOTAL_API_KEY", "key")
+        self.router.get(f"{reputation.VIRUSTOTAL_URL}example.com").respond(429)
+
+        assert await _run(monkeypatch, ReputationScanner()) == (
+            100,
+            ["Domain reputation undetermined (VirusTotal)"],
+            ["reputation: VirusTotal check failed for example.com: HTTP 429"],
+        )
+
     async def test_spamhaus_unavailable(self, monkeypatch):
         self._spamhaus(monkeypatch, TEMPORARY_FAILURE)
 

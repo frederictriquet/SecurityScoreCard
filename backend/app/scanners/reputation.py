@@ -6,7 +6,8 @@ import logging
 import os
 import re
 import socket
-from collections import Counter
+from collections import Counter, deque
+from time import monotonic
 from typing import cast
 
 import httpx
@@ -57,6 +58,17 @@ SAFE_BROWSING_THREATS = {
     ),
 }
 
+# https://docs.virustotal.com/reference/domain-info
+VIRUSTOTAL_URL = "https://www.virustotal.com/api/v3/domains/"
+# A single engine is often a false positive.
+VIRUSTOTAL_MIN_ENGINES = 2
+# Quota of the free API: https://docs.virustotal.com/reference/public-vs-premium-api
+# The daily quota is left to VirusTotal, which answers HTTP 429 once it is exhausted.
+VIRUSTOTAL_MAX_REQUESTS = 4
+VIRUSTOTAL_WINDOW_SECONDS = 60
+# Times of the latest requests, shared by all the scans of the process
+_virustotal_requests: deque[float] = deque()
+
 # Team Cymru IP to ASN mapping, a free DNS service: https://www.team-cymru.com/ip-asn-mapping
 CYMRU_ZONE = "asn.cymru.com"
 # "<ASN> [<ASN>...] | <prefix> | <country> | <registry> | <date>", the country can be empty
@@ -104,13 +116,14 @@ class ReputationScanner(BaseScanner):
     async def scan(self, domain: str) -> ScanResult:
         findings: list[FindingData] = []
 
-        # SURBL/URIBL, PhishTank, URLhaus and Safe Browsing are domain-based
-        # and independent of the resolved IP, so run them up front regardless
-        # of whether the domain resolves to an IP.
+        # SURBL/URIBL, PhishTank, URLhaus, Safe Browsing and VirusTotal are
+        # domain-based and independent of the resolved IP, so run them up front
+        # regardless of whether the domain resolves to an IP.
         await _check_surbl_uribl(domain, findings)
         await _check_phishtank(domain, findings)
         await _check_urlhaus(domain, findings)
         await _check_safe_browsing(domain, findings)
+        await _check_virustotal(domain, findings)
 
         ips = _resolve_ips(domain)
         if not ips:
@@ -763,4 +776,115 @@ async def _check_safe_browsing(domain: str, findings: list[FindingData]) -> None
             "reported in error, tell Google at https://www.google.com/safebrowsing/report_error/."
         ),
         raw_data=json.dumps({"matches": matches}),
+    ))
+
+
+def _take_virustotal_slot() -> bool:
+    """Count one more request in the sliding window, unless the quota is used up."""
+    now = monotonic()
+    while _virustotal_requests and now - _virustotal_requests[0] >= VIRUSTOTAL_WINDOW_SECONDS:
+        _virustotal_requests.popleft()
+    if len(_virustotal_requests) >= VIRUSTOTAL_MAX_REQUESTS:
+        return False
+    _virustotal_requests.append(now)
+    return True
+
+
+def _parse_virustotal(payload: object) -> dict[str, int]:
+    """Number of engines per verdict in the last analysis of a domain.
+
+    Raises ValueError on any other shape than the documented one.
+    """
+    value = payload
+    for key in ("data", "attributes", "last_analysis_stats"):
+        value = value.get(key) if isinstance(value, dict) else None
+    if not isinstance(value, dict) or "malicious" not in value:
+        raise ValueError("expected the statistics of the last analysis")
+    # bool is a subclass of int
+    if not all(type(count) is int for count in value.values()):
+        raise ValueError("expected a number of engines for each verdict")
+    return value
+
+
+async def _check_virustotal(domain: str, findings: list[FindingData]) -> None:
+    """Check the registrable domain against the engines of VirusTotal [SPEC-7.7].
+
+    Requires VIRUSTOTAL_API_KEY: without it, no request is sent. A domain that could
+    not be checked is logged and reported as information, and never changes the score.
+    """
+    # Stripped because httpx quotes an illegal header value (stray newline)
+    # in its error message, which would expose the key.
+    api_key = os.getenv("VIRUSTOTAL_API_KEY", "").strip()
+    if not api_key:
+        logger.debug(
+            "reputation: VirusTotal check of %s skipped, VIRUSTOTAL_API_KEY is not set", domain
+        )
+        return
+
+    registrable = _registrable_domain(domain)
+
+    def undetermined(cause: str) -> None:
+        logger.warning("reputation: VirusTotal check failed for %s: %s", registrable, cause)
+        findings.append(FindingData(
+            severity="info",
+            title="Domain reputation undetermined (VirusTotal)",
+            description=(
+                f"VirusTotal gave no usable answer for {registrable}: {cause}. "
+                "The score is not affected."
+            ),
+            remediation=(
+                "Run the scan again later. If the problem persists, check the value of "
+                "VIRUSTOTAL_API_KEY and the remaining quota of the VirusTotal account."
+            ),
+        ))
+
+    if not _take_virustotal_slot():
+        undetermined(
+            f"request not sent, limit of {VIRUSTOTAL_MAX_REQUESTS} requests per minute reached"
+        )
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(
+                f"{VIRUSTOTAL_URL}{registrable}", headers={"x-apikey": api_key}
+            )
+    except (httpx.HTTPError, ValueError) as exc:
+        # Only the exception type is reported: its message may quote headers.
+        undetermined(type(exc).__name__)
+        return
+
+    if resp.status_code == 404:
+        logger.debug("reputation: VirusTotal does not know %s", registrable)
+        return
+    if resp.status_code != 200:
+        # Rejected key, exhausted quota, server error...
+        undetermined(f"HTTP {resp.status_code}")
+        return
+
+    try:
+        stats = _parse_virustotal(resp.json())
+    except ValueError as exc:
+        undetermined(f"unreadable response, {describe_error(exc)}")
+        return
+
+    malicious = stats["malicious"]
+    if malicious < VIRUSTOTAL_MIN_ENGINES:
+        return
+
+    findings.append(FindingData(
+        severity="medium",
+        title=f"Domain flagged as malicious by {malicious} engines on VirusTotal",
+        description=(
+            f"In the last analysis available on VirusTotal, {malicious} security engines "
+            f"classified {registrable} as malicious. Security products that rely on these "
+            "engines may block the domain."
+        ),
+        remediation=(
+            "Search for the domain on https://www.virustotal.com to see which engines flag it. "
+            "Check whether the site is compromised or hosts harmful content, and clean it up. "
+            "If the detection is a false positive, report it to the vendor of each engine: "
+            "https://docs.virustotal.com/docs/false-positive-contacts."
+        ),
+        raw_data=json.dumps({"domain": registrable, "last_analysis_stats": stats}),
     ))
