@@ -20,6 +20,7 @@ CRT_SH_URL = "https://crt.sh/"
 
 PROBE_TIMEOUT = 5  # seconds, for the name lookup and for each network operation
 MAX_REDIRECTS = 10
+MAX_PROBED_SUBDOMAINS = 30
 
 # Common services that an abandoned CNAME may point to
 TAKEOVER_SIGNATURES = [
@@ -193,8 +194,13 @@ async def _get_pinned(
     raise error or httpx.ConnectError(f"no address for {url.host}")
 
 
+def _select_probed(subdomains: set[str]) -> list[str]:
+    """Limit the number of requests. Sorted, so that two scans probe the same subdomains."""
+    return sorted(subdomains)[:MAX_PROBED_SUBDOMAINS]
+
+
 async def _check_takeover(subdomains: set[str], findings: list) -> None:
-    probed = list(subdomains)[:30]  # limit the number of requests
+    probed = _select_probed(subdomains)
     failures: dict[str, BaseException | str] = {}
     async with _probe_client() as client:
         for sub in probed:

@@ -251,7 +251,7 @@ class TestCheckTakeover:
 
         await _check_takeover(subs, [])
 
-        assert len(sent) == 30
+        assert [url for _, url in sent] == [f"https://{sub}/" for sub in sorted(subs)[:30]]
 
 
 # ===================================================================
