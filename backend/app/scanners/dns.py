@@ -184,8 +184,12 @@ class DnsScanner(BaseScanner):
                 continue
             except dns.exception.DNSException as exc:
                 failures[selector] = exc
-        if not found:
-            log_failed_probes(logger, f"dns: DKIM check of {domain}", failures, len(selectors))
+        if found:
+            return
+        log_failed_probes(logger, f"dns: DKIM check of {domain}", failures, len(selectors))
+        # A selector whose query failed may exist: DKIM is absent only if every
+        # selector got a negative answer.
+        if not failures:
             findings.append(FindingData(
                 severity="medium",
                 title="DKIM not detected",

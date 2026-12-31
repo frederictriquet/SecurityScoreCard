@@ -16,7 +16,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 |---|-------|----------|--------|-------|
 | 1.1 | SPF — presence and syntax | high | [x] | `dnspython` |
 | 1.2 | DMARC — presence and policy (none/quarantine/reject) | high | [x] | `dnspython` |
-| 1.3 | DKIM — common selectors | medium | [x] | `dnspython` |
+| 1.3 | DKIM — common selectors | medium | [x] | `dnspython` (no selector found and a failed query → indeterminate, never a hit) |
 | 1.4 | DNSSEC — signed or not | high | [x] | `dnspython` |
 | 1.5 | MX — presence and consistency | medium | [x] | `dnspython` |
 | 1.6 | CAA — Certificate Authority Authorization | high | [x] | `dnspython` — check which CAs are authorized |

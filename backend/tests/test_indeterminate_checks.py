@@ -89,6 +89,9 @@ RECORDS = {
 }
 
 
+DKIM_SELECTORS = ["default", "google", "mail", "dkim", "k1", "selector1", "selector2"]
+
+
 @pytest.fixture
 def dns_zone(monkeypatch):
     """Serve the records of the returned dict; an exception stored there is raised.
@@ -153,8 +156,8 @@ class TestDns:
         score, findings, logs = await _run(monkeypatch, DnsScanner())
 
         # Same findings as without any record, except for those that need a definite answer.
-        assert score == 55
-        assert len(findings) == 7
+        assert score == 65
+        assert len(findings) == 6
         checks = [
             "SPF check", "DMARC", "DKIM", "DNSSEC", "MX check", "STARTTLS", "CAA", "MTA-STS",
             "DANE", "SPF lookup count", "TLS-RPT", "BIMI", "AXFR", "wildcard", "redundancy",
@@ -165,6 +168,42 @@ class TestDns:
         assert len(logs) == len(checks)
         [dkim] = [log for log in logs if "DKIM" in log]
         assert "7 of 7 probes failed (default, google, mail, dkim, k1 and 2 more)" in dkim
+
+    @pytest.mark.parametrize("error", [dns.exception.Timeout(), dns.resolver.NoNameservers()])
+    async def test_dkim_selectors_without_answer(self, monkeypatch, dns_zone, error):
+        del dns_zone["example.com", "MX"]
+        for selector in DKIM_SELECTORS:
+            dns_zone[f"{selector}._domainkey.example.com", "TXT"] = error
+
+        score, findings, logs = await _run(monkeypatch, DnsScanner())
+
+        assert (score, findings) == (100, ["No MX record"])
+        [message] = logs
+        assert "DKIM" in message
+        assert "7 of 7 probes failed" in message
+
+    async def test_one_dkim_selector_without_answer(self, monkeypatch, dns_zone):
+        del dns_zone["example.com", "MX"]
+        del dns_zone["default._domainkey.example.com", "TXT"]
+        dns_zone["selector2._domainkey.example.com", "TXT"] = dns.exception.Timeout()
+
+        score, findings, logs = await _run(monkeypatch, DnsScanner())
+
+        assert (score, findings) == (100, ["No MX record"])
+        [message] = logs
+        assert "DKIM" in message
+        assert "1 of 7 probes failed (selector2)" in message
+
+    @pytest.mark.parametrize("answer", [dns.resolver.NXDOMAIN(), dns.resolver.NoAnswer()])
+    async def test_absent_dkim_selectors(self, monkeypatch, dns_zone, answer):
+        del dns_zone["example.com", "MX"]
+        for selector in DKIM_SELECTORS:
+            dns_zone[f"{selector}._domainkey.example.com", "TXT"] = answer
+
+        # 90: the deduction of a single medium finding.
+        assert await _run(monkeypatch, DnsScanner()) == (
+            90, ["DKIM not detected", "No MX record"], []
+        )
 
     async def test_unreachable_name_server(self, monkeypatch, dns_zone):
         def drop(*args, **kwargs):
