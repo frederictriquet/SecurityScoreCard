@@ -5,7 +5,6 @@ the findings, which the logs must not influence.
 """
 
 import json
-import smtplib
 import socket
 from unittest.mock import AsyncMock
 
@@ -119,7 +118,7 @@ def _block_port_25(monkeypatch):
         assert address[1] == 25
         raise TimeoutError("timed out")
 
-    monkeypatch.setattr(smtplib.socket, "create_connection", connect)
+    monkeypatch.setattr(socket, "create_connection", connect)
 
 
 class TestDns:
