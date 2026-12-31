@@ -123,7 +123,7 @@ The same operations are available through the API: see [`/api/schedules`](docs/D
 - **Authorization**: `nmap`, `testssl.sh`, the zone transfer attempt (AXFR) and, when enabled, the open relay test contact the target directly. Only scan domains you are authorized to test.
 - **Subdomains**: a scan also sends HTTP and HTTPS requests (ports 80 and 443) to up to 30 subdomains found in the certificate logs, and follows their redirects. Some of them can be hosted by third parties. Make sure that your authorization covers them.
 - **Open relay test**: disabled by default, enabled for every scan with `OPEN_RELAY_CHECK=true`. It asks up to 3 mail servers (MX) of the domain to accept a recipient at `example.com`, an external domain, and disconnects before the `DATA` command: no message is sent. The mail server can log the attempt as abuse and block the IP address of the scanner.
-- **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
+- **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access: see [VPS Deployment](#vps-deployment).
 - **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan, and the creation of schedules has its own quota of 5 per minute. [Batch scans](#batch-scans) have their own quota of 1 batch per minute. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
 
 ### Known limitations
@@ -175,10 +175,20 @@ The app is available at `http://localhost:8080`.
 
 ## VPS Deployment
 
+For now, this project is not meant to be exposed on the Internet. It does not restrict access by itself: set up the restriction outside the project, before starting the containers.
+
+Anyone who can reach port 8080 can:
+
+- launch scans, `nmap` and `testssl.sh` included, from the IP address of the server;
+- read the scan history and the findings;
+- delete scans.
+
+`docker-compose.yml` publishes port 8080 on all the network interfaces of the server. On Debian and Ubuntu, a `ufw` rule does not close it: according to the [Docker documentation](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw), the traffic of published ports is diverted before it reaches the `ufw` rules. Filter the port upstream, for example with the network firewall of the hosting provider, and check from an unauthorized machine that it does not answer.
+
 ### Prerequisites
 
 - Docker + Docker Compose
-- Port 8080 open (published by `docker-compose.yml`)
+- Port 8080 reachable only by the people allowed to use the application
 
 ```bash
 # Debian/Ubuntu
