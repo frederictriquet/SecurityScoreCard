@@ -1,5 +1,6 @@
 """Tests for app.scanners.dns — DnsScanner and all its checks."""
 
+import base64
 import json
 import logging
 import socket
@@ -10,12 +11,15 @@ from unittest.mock import AsyncMock, patch
 
 import dns.exception
 import dns.rcode
+import dns.rdata
 import dns.resolver
 import dns.asyncresolver
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from dns.xfr import TransferError
 
 from app.scanners.dns import DnsScanner, MxProbeResult, _probe_open_relay
-from app.scanners.base import FindingData
+from app.scanners.base import FindingData, ScanResult
 from tests.conftest import FakeDnsAnswer, FakeTxtRecord, FakeMxRecord, fake_smtp_server
 
 
@@ -176,6 +180,138 @@ class TestDkim:
         findings = []
         await scanner._check_dkim("example.com", resolver, findings)
         assert len(findings) == 0
+
+
+def _public_key(key, encoding=Encoding.DER, fmt=PublicFormat.SubjectPublicKeyInfo) -> str:
+    return base64.b64encode(key.public_key().public_bytes(encoding, fmt)).decode()
+
+
+def _rsa_key(bits: int, fmt=PublicFormat.SubjectPublicKeyInfo) -> str:
+    return _public_key(rsa.generate_private_key(public_exponent=65537, key_size=bits), fmt=fmt)
+
+
+def _txt(*strings: str) -> dns.rdata.Rdata:
+    return dns.rdata.from_text("IN", "TXT", " ".join(f'"{s}"' for s in strings))
+
+
+class TestDkimKey:
+    """The published keys, read by a full scan of a domain that only has DKIM records."""
+
+    @pytest.fixture
+    def scan(self, monkeypatch):
+        async def _scan(selectors: dict) -> tuple[int, list[FindingData]]:
+            """Return the points lost to DKIM and its findings.
+
+            ``selectors`` maps each existing selector to its records or to an exception.
+            """
+            async def resolve(name, rdtype):
+                selector, _, rest = name.partition(".")
+                answer = selectors.get(selector) if rest == "_domainkey.example.com" else None
+                if answer is None:
+                    raise dns.resolver.NXDOMAIN()
+                if isinstance(answer, Exception):
+                    raise answer
+                return FakeDnsAnswer(answer)
+
+            resolver = AsyncMock(spec=dns.asyncresolver.Resolver)
+            resolver.resolve = resolve
+            monkeypatch.setattr(dns.asyncresolver, "Resolver", lambda: resolver)
+            result = await DnsScanner().scan("example.com")
+            dkim = [f for f in result.findings if "DKIM" in f.title]
+            others = [f for f in result.findings if "DKIM" not in f.title]
+            score_without_dkim = ScanResult.from_findings(others).score
+            assert score_without_dkim is not None and result.score is not None
+            return score_without_dkim - result.score, dkim
+
+        return _scan
+
+    @pytest.mark.parametrize("fmt", [PublicFormat.SubjectPublicKeyInfo, PublicFormat.PKCS1])
+    async def test_rsa_1024(self, scan, fmt):
+        lost, [finding] = await scan({"default": [_txt(f"v=DKIM1; k=rsa; p={_rsa_key(1024, fmt)}")]})
+
+        assert lost == 10
+        assert (finding.severity, finding.title) == ("medium", "Weak DKIM key")
+        assert "default (1024 bits)" in finding.description
+        assert finding.remediation
+        assert json.loads(finding.raw_data) == {
+            "weak_dkim_keys": [{"selector": "default", "key_size": 1024}]
+        }
+
+    @pytest.mark.parametrize("fmt", [PublicFormat.SubjectPublicKeyInfo, PublicFormat.PKCS1])
+    async def test_rsa_2048(self, scan, fmt):
+        key = _rsa_key(2048, fmt)
+        record = _txt("v=DKIM1; k=rsa; p=" + key[:200], key[200:])
+        assert await scan({"default": [record]}) == (0, [])
+
+    async def test_key_split_into_several_strings(self, scan):
+        key = _rsa_key(1024)
+        # The tags are optional, except the key; spaces are allowed inside the key.
+        record = _txt("p=" + key[:50], key[50:120] + " ", " " + key[120:])
+        lost, [finding] = await scan({"default": [record]})
+        assert lost == 10
+        assert "default (1024 bits)" in finding.description
+
+    async def test_weak_keys_share_one_finding(self, scan):
+        key = _rsa_key(1536)
+        lost, [finding] = await scan({
+            "google": [_txt(f"v=DKIM1; p={_rsa_key(1024)}")],
+            "selector2": [_txt("v=DKIM1; p=" + key[:200], key[200:])],
+        })
+        assert lost == 10
+        assert json.loads(finding.raw_data) == {"weak_dkim_keys": [
+            {"selector": "google", "key_size": 1024},
+            {"selector": "selector2", "key_size": 1536},
+        ]}
+
+    async def test_weak_key_on_a_later_selector(self, scan):
+        key = _rsa_key(2048)
+        lost, [finding] = await scan({
+            "default": [_txt("v=DKIM1; p=" + key[:200], key[200:])],
+            "selector1": [_txt(f"v=DKIM1; p={_rsa_key(1024)}")],
+        })
+        assert lost == 10
+        assert "selector1 (1024 bits)" in finding.description
+        assert "default" not in finding.description
+
+    async def test_ed25519(self, scan):
+        key = _public_key(ed25519.Ed25519PrivateKey.generate(), Encoding.Raw, PublicFormat.Raw)
+        assert await scan({"default": [_txt(f"v=DKIM1; k=ed25519; p={key}")]}) == (0, [])
+
+    @pytest.mark.parametrize("record", ["v=DKIM1; p=", "v=DKIM1; k=ed25519; p= ;"])
+    async def test_revoked_key(self, scan, record):
+        lost, [finding] = await scan({"mail": [_txt(record)]})
+        assert lost == 0
+        assert (finding.severity, finding.title) == ("info", "DKIM key revoked")
+        assert json.loads(finding.raw_data) == {"revoked_dkim_selectors": ["mail"]}
+
+    @pytest.mark.parametrize("record", [
+        "v=DKIM1; k=rsa; p=not*base64",
+        "v=DKIM1; k=rsa; p=ABC",
+        "v=DKIM1; k=rsa; p=AAAA",
+        "v=DKIM1; k=rsa; p=\\233\\233",
+        f"v=DKIM1; k=rsa; p={_public_key(ec.generate_private_key(ec.SECP256R1()))}",
+        "v=DKIM1; k=unknown; p=AAAA",
+        "v=DKIM1; k=rsa",
+        # Answers of a wildcard record.
+        "v=spf1 -all",
+        "v=DMARC1; p=",
+    ])
+    async def test_unreadable_key_is_not_reported(self, scan, caplog, record):
+        with caplog.at_level(logging.DEBUG, logger="app.scanners.dns"):
+            assert await scan({"default": [_txt(record)]}) == (0, [])
+        [log] = [r for r in caplog.records if "default._domainkey.example.com" in r.getMessage()]
+        assert log.levelno == logging.DEBUG
+
+    async def test_failed_query_does_not_hide_a_weak_key(self, scan, caplog):
+        lost, [finding] = await scan({
+            "default": dns.exception.Timeout(),
+            "google": [_txt(f"v=DKIM1; p={_rsa_key(1024)}")],
+        })
+        assert lost == 10
+        assert "google (1024 bits)" in finding.description
+        [log] = [r for r in caplog.records if "DKIM" in r.getMessage()]
+        assert log.levelno == logging.WARNING
+        assert "1 of 7 probes failed (default)" in log.getMessage()
 
 
 # ===================================================================

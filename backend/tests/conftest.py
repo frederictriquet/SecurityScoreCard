@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock
 import dns.asyncresolver
 import dns.resolver
 import dns.name
+import dns.rdata
+import dns.rdtypes.ANY.TXT
 
 # Re-create the engine AFTER setting DATABASE_URL
 import app.database as _db
@@ -109,6 +111,12 @@ class FakeTxtRecord:
 
     def to_text(self) -> str:
         return self._text
+
+    @property
+    def strings(self) -> tuple[bytes, ...]:
+        record = dns.rdata.from_text("IN", "TXT", self._text)
+        assert isinstance(record, dns.rdtypes.ANY.TXT.TXT)
+        return record.strings
 
 
 class FakeMxRecord:

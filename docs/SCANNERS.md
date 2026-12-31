@@ -16,6 +16,8 @@ It returns a `ScanResult` with a score (0-100) and a list of findings. A score o
 | DMARC present | High |
 | DMARC policy (none/quarantine/reject) | Medium |
 | DKIM (heuristic via TXT records) | Medium |
+| DKIM key size (RSA < 2048 bits) | Medium |
+| DKIM key revoked (empty `p=`) | Info |
 | DNSSEC enabled | Low |
 | MX records present | Info |
 | Consistent TTLs | Info |

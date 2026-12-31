@@ -8,7 +8,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 
 | Module | Checks | Tools |
 |--------|--------|-------|
-| **DNS Health** | SPF (including the 10-lookup limit), DMARC, DKIM, DNSSEC, MX, STARTTLS and certificate on the MX, open relay (opt-in), CAA, MTA-STS, DANE, TLS-RPT, BIMI, AXFR, wildcard, NS redundancy, homograph domains | `dnspython` |
+| **DNS Health** | SPF (including the 10-lookup limit), DMARC, DKIM (including the RSA key size), DNSSEC, MX, STARTTLS and certificate on the MX, open relay (opt-in), CAA, MTA-STS, DANE, TLS-RPT, BIMI, AXFR, wildcard, NS redundancy, homograph domains | `dnspython`, `cryptography` |
 | **TLS / SSL** | Certificate validity, chain, TLS versions, ciphers, key size, signature algo, OCSP, CT, vulnerabilities (Heartbleed, POODLE, ROBOT, CRIME…), wildcard cert, SAN coverage | `ssl` stdlib, `cryptography`, `testssl.sh` |
 | **HTTP Headers** | HSTS, CSP, X-Frame-Options, X-Content-Type, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, Cache-Control, X-XSS-Protection | `httpx` |
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |

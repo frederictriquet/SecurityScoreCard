@@ -154,7 +154,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 | 9.2 | MX TLS certificate | medium | [x] | STARTTLS handshake + chain/hostname/expiry validation (same SMTP connection as 9.1; port 25 blocked → indeterminate) |
 | 9.3 | Open relay test | critical | [x] | Opt-in with `OPEN_RELAY_CHECK` (disabled by default). Attempt RCPT TO to an external domain (`example.com`) on up to 3 MX, then disconnect before DATA: no message is sent. Port 25 blocked or temporary reply → indeterminate, never a finding |
 | 9.4 | SPF — number of DNS lookups (max 10) | medium | [x] | Count include/a/mx/ptr/exists/redirect mechanisms |
-| 9.5 | DKIM — key size (RSA 1024 = weak) | medium | [ ] | Parse the public key from the TXT record |
+| 9.5 | DKIM — key size (RSA 1024 = weak) | medium | [x] | `cryptography` on the `p=` tag of the 7 common selectors. RSA < 2048 bits → a single finding listing the selectors; revoked key (empty `p=`) → info; Ed25519 or unreadable key → no finding |
 
 ---
 

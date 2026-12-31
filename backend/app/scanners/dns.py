@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -12,6 +13,10 @@ import dns.resolver
 import dns.asyncresolver
 import dns.rdtypes.ANY.MX
 import dns.rdtypes.ANY.NS
+import dns.rdtypes.ANY.TXT
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from app.scanners.base import (
     BaseScanner,
@@ -40,6 +45,11 @@ _RELAY_PROBE_RECIPIENT = "relay-probe-recipient@example.com"
 # applies to each SMTP exchange, not to the whole dialogue.
 _RELAY_PROBE_DEADLINE = 15.0
 
+_DKIM_SELECTORS = ("default", "google", "mail", "dkim", "k1", "selector1", "selector2")
+
+# RFC 8301: signers should use RSA keys of at least 2048 bits.
+_DKIM_MIN_RSA_BITS = 2048
+
 # The name or the record does not exist: an answer, not a failed query.
 _NEGATIVE_ANSWERS = (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer)
 
@@ -53,6 +63,44 @@ def _log_dns_failure(check: str, name: str, exc: dns.exception.DNSException) -> 
         "dns: %s check could not be completed, the DNS query for %s failed: %s",
         check, name, describe_error(exc),
     )
+
+
+def _parse_dkim_tags(record: dns.rdtypes.ANY.TXT.TXT) -> dict[str, str]:
+    """Tags of a DKIM key record, empty if the record is of another kind.
+
+    A long record is split into several strings, to be joined without separator.
+    """
+    text = b"".join(record.strings).decode("ascii", errors="replace")
+    tags: dict[str, str] = {}
+    for part in text.split(";"):
+        name, separator, value = part.partition("=")
+        if separator:
+            tags[name.strip()] = value.strip()
+    # The version is optional, but a wildcard can return the SPF or DMARC record.
+    return tags if tags.get("v", "DKIM1") == "DKIM1" else {}
+
+
+def _dkim_rsa_key_size(tags: dict[str, str], name: str) -> int | None:
+    """Size in bits of the RSA key of a DKIM record, None if it holds no readable one."""
+    key_type = tags.get("k", "rsa")
+    if key_type != "rsa":
+        # Ed25519 keys have a fixed size; other types are unknown.
+        logger.debug("dns: DKIM key size of %s not checked, key type %r", name, key_type)
+        return None
+    if "p" not in tags:
+        logger.debug("dns: DKIM key size of %s not checked, no public key", name)
+        return None
+    try:
+        der = base64.b64decode("".join(tags["p"].split()), validate=True)
+        # Accepts both published formats, SubjectPublicKeyInfo and PKCS#1.
+        key = load_der_public_key(der)
+    except (ValueError, UnsupportedAlgorithm) as exc:
+        logger.debug("dns: DKIM key of %s not readable: %s", name, describe_error(exc))
+        return None
+    if not isinstance(key, rsa.RSAPublicKey):
+        logger.debug("dns: DKIM key of %s is not the announced RSA key", name)
+        return None
+    return key.key_size
 
 
 @dataclass
@@ -172,24 +220,72 @@ class DnsScanner(BaseScanner):
             _log_dns_failure("DMARC", f"_dmarc.{domain}", exc)
 
     async def _check_dkim(self, domain: str, resolver: dns.asyncresolver.Resolver, findings: list) -> None:
-        selectors = ["default", "google", "mail", "dkim", "k1", "selector1", "selector2"]
-        found = False
+        """Look for DKIM on common selectors (1.3) and check the key sizes (9.5).
+
+        Any TXT answer counts as a selector, even if its key is revoked or not
+        readable. Weak keys share one finding, so that they are deducted once.
+        """
         failures: dict[str, BaseException | str] = {}
-        for selector in selectors:
+
+        async def _query(selector: str) -> list[dns.rdtypes.ANY.TXT.TXT] | None:
             try:
-                await resolver.resolve(f"{selector}._domainkey.{domain}", "TXT")
-                found = True
-                break
+                answers = await resolver.resolve(f"{selector}._domainkey.{domain}", "TXT")
             except _NEGATIVE_ANSWERS:
-                continue
+                return None
             except dns.exception.DNSException as exc:
                 failures[selector] = exc
-        if found:
-            return
-        log_failed_probes(logger, f"dns: DKIM check of {domain}", failures, len(selectors))
+                return None
+            # dnspython types the answer items as the base ``Rdata``; cast to the
+            # concrete TXT record type to expose the ``strings`` attribute.
+            return [cast(dns.rdtypes.ANY.TXT.TXT, r) for r in answers]
+
+        answers = await asyncio.gather(*(_query(s) for s in _DKIM_SELECTORS))
+        log_failed_probes(logger, f"dns: DKIM check of {domain}", failures, len(_DKIM_SELECTORS))
+
+        weak_keys: list[tuple[str, int]] = []
+        revoked: list[str] = []
+        for selector, records in zip(_DKIM_SELECTORS, answers):
+            for record in records or []:
+                tags = _parse_dkim_tags(record)
+                if tags.get("p") == "":
+                    revoked.append(selector)
+                    continue
+                key_size = _dkim_rsa_key_size(tags, f"{selector}._domainkey.{domain}")
+                if key_size is not None and key_size < _DKIM_MIN_RSA_BITS:
+                    weak_keys.append((selector, key_size))
+
+        if weak_keys:
+            listed = ", ".join(f"{selector} ({size} bits)" for selector, size in weak_keys)
+            findings.append(FindingData(
+                severity="medium",
+                title="Weak DKIM key",
+                description=(
+                    f"The following DKIM selector(s) publish an RSA key shorter than "
+                    f"{_DKIM_MIN_RSA_BITS} bits: {listed}. An attacker who factors the "
+                    "key can sign emails on behalf of the domain."
+                ),
+                remediation=(
+                    f"Publish an RSA key of at least {_DKIM_MIN_RSA_BITS} bits under a new "
+                    "selector, sign with it, then revoke the old key."
+                ),
+                raw_data=json.dumps({"weak_dkim_keys": [
+                    {"selector": selector, "key_size": size} for selector, size in weak_keys
+                ]}),
+            ))
+        if revoked:
+            findings.append(FindingData(
+                severity="info",
+                title="DKIM key revoked",
+                description=(
+                    "The following DKIM selector(s) publish an empty public key, which "
+                    f"means that the key is revoked: {', '.join(revoked)}."
+                ),
+                raw_data=json.dumps({"revoked_dkim_selectors": revoked}),
+            ))
+
         # A selector whose query failed may exist: DKIM is absent only if every
         # selector got a negative answer.
-        if not failures:
+        if not failures and all(records is None for records in answers):
             findings.append(FindingData(
                 severity="medium",
                 title="DKIM not detected",

@@ -15,6 +15,7 @@ from unittest.mock import patch, AsyncMock, MagicMock
 from datetime import datetime, timezone, timedelta
 
 import dns.asyncresolver
+import dns.rdata
 import dns.resolver
 import httpx
 import respx
@@ -115,7 +116,7 @@ def _dns_mock():
                 raise dns.resolver.NoAnswer()
             if "_domainkey" in name:
                 if name.startswith("default._domainkey"):
-                    return [FakeRecord('"v=DKIM1; k=rsa; p=ABC"')]
+                    return [dns.rdata.from_text("IN", "TXT", '"v=DKIM1; k=rsa; p=ABC"')]
                 raise dns.resolver.NXDOMAIN()
             # TXT of the main domain → SPF
             return [FakeRecord('"v=spf1 include:_spf.google.com ~all"')]
@@ -308,10 +309,7 @@ class TestFullIntegration:
         async def bad_dns_resolve(name, rdtype):
             if rdtype == "TXT" and not name.startswith("_"):
                 # No SPF
-                class FakeRecord:
-                    def to_text(self):
-                        return '"some-other-txt-record"'
-                return [FakeRecord()]
+                return [dns.rdata.from_text("IN", "TXT", '"some-other-txt-record"')]
             return await original_resolve(name, rdtype)
 
         dns_resolver.resolve = AsyncMock(side_effect=bad_dns_resolve)
