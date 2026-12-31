@@ -53,6 +53,7 @@
 | Endpoint | Method | Description |
 |----------|---------|-------------|
 | `/api/scans` | POST | Launch a scan (body: `{domain}`) |
+| `/api/scans/batch` | POST | Launch the scans of 1 to 20 domains (body: `{domains: [{domain, confirm?}]}`), 1 batch per minute per client IP address |
 | `/api/scans` | GET | List recent scans |
 | `/api/scans/{id}` | GET | Scan details + modules |
 | `/api/scans/{id}` | DELETE | Delete a scan |
@@ -69,6 +70,17 @@
 - Computes the global score at the end
 - Stores the warnings and errors logged by each scanner in `scan_logs` (`scanners/log_capture.py`). A context variable tells which module a record belongs to, so blocking code must run through `asyncio.to_thread`: `loop.run_in_executor` does not propagate the context, and its logs would not be stored.
 - A scanner logs a warning for each check it could not perform (service unreachable, blocked port, missing tool, HTTP 429 or 5xx), in words the user can understand. A negative answer (NXDOMAIN, no record, 403, 404) is a result and stays below `WARNING`. A check made of repeated probes logs a single message, through `log_failed_probes` (`scanners/base.py`).
+
+### Batch scans (`batch.py`)
+
+`POST /api/scans/batch` creates one `pending` scan per distinct domain and answers at once. A background task then runs them, 2 at a time (`MAX_CONCURRENT_SCANS`), because each scan runs `nmap` and `testssl.sh`.
+
+- A single semaphore is shared by all the batches. Single, re-run and scheduled scans do not use it, so more than 2 scans can run at the same time.
+- The queue is in memory and has no maximum size. What limits it is the size of a batch (20 domains, `MAX_BATCH_DOMAINS` in `schemas.py`) and the rate limit of 1 batch per minute per client IP address.
+- After a restart, the scans that were waiting or running become `failed` as described in [Interrupted scans](#interrupted-scans-interrupted_scanspy). They are not resumed.
+- A scan deleted while it waits is skipped with a warning. A scan that fails unexpectedly becomes `failed`, and the others still run.
+- Unconfirmed homographs are refused in a FastAPI dependency, which runs before the rate limit is applied: a batch refused with a `409` does not count, nor does one refused by the validation (`422`).
+- The backend must run as a single process: each process would have its own queue and its own rate limit counters.
 
 ### Scheduler (`scheduler.py`)
 

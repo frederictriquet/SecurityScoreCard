@@ -16,6 +16,7 @@ SecurityScoreCard/
 │   │   ├── database.py              # Engine async SQLAlchemy + session
 │   │   ├── models.py                # SQLAlchemy models (Scan, ScanModule, Finding, ScanLog, ScanSchedule)
 │   │   ├── schemas.py               # Pydantic schemas (request/response)
+│   │   ├── batch.py                 # Runs the batch scans, 2 at a time
 │   │   ├── scheduler.py             # Background loop that runs the scheduled scans
 │   │   ├── alerts.py                # Decides whether a scheduled scan deserves an alert
 │   │   ├── webhook.py               # Sends the alerts to a Slack-compatible webhook

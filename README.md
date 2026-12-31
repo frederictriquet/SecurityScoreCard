@@ -54,6 +54,49 @@ A module that could not verify anything has no score (shown as `—`) and is exc
 
 Submitting a domain again adds a scan to its history. The scan page shows the score change since the previous completed scan and the findings that appeared or were resolved. From that page, a scan can be re-run either as a new history entry or in place, which overwrites its results. Reports can be exported as PDF.
 
+### Batch scans
+
+`POST /api/scans/batch` launches the scans of 1 to 20 domains with one request, for a CI pipeline or a fleet of domains. It is only available through the API. The response lists one `pending` scan per distinct domain and does not wait for the results: follow each scan with `GET /api/scans/{id}`.
+
+- **Refusals**: a batch is accepted or refused as a whole. The API answers `422` when a domain is invalid or when the number of domains is not between 1 and 20, and `409` when a homograph domain is not confirmed with `"confirm": true`.
+- **Rate limit**: 1 batch per minute per client IP address, `429` beyond. Batches refused with a `409` or a `422` do not count.
+- **Queue**: 2 batch scans run at a time, all batches together, because each one runs `nmap` and `testssl.sh`. The others wait as `pending`, in memory, and the queue has no maximum size. Single and scheduled scans do not go through this queue.
+- **Restart**: the queue does not survive a restart of the backend. The scans that were waiting or running become `failed` and are not resumed: submit their domains again.
+
+This script needs `curl` 7.76 or later and `jq`. It scans the domains given as arguments, waits for the results and exits with an error if a scan failed or scored below 70:
+
+```bash
+#!/usr/bin/env bash
+# Usage: ./scan-batch.sh example.com example.org
+set -euo pipefail
+
+API="${API:-http://localhost:8080/api}"
+MIN_SCORE="${MIN_SCORE:-70}"
+
+body=$(jq -n '{domains: [$ARGS.positional[] | {domain: .}]}' --args "$@")
+# On a refusal, print the reason given by the API.
+scans=$(curl -sS --fail-with-body -H 'Content-Type: application/json' \
+  -d "$body" "$API/scans/batch") || { echo "$scans" >&2; exit 1; }
+
+exit_code=0
+for id in $(jq -r '.[].id' <<< "$scans"); do
+  while true; do
+    scan=$(curl -sS --fail "$API/scans/$id")
+    status=$(jq -r '.status' <<< "$scan")
+    [[ $status == completed || $status == failed ]] && break
+    sleep 10
+  done
+  jq -r '"\(.domain): \(.status), score \(.score // "-"), grade \(.grade // "-")"' <<< "$scan"
+  jq -e --argjson min "$MIN_SCORE" '.status == "completed" and .score >= $min' \
+    <<< "$scan" > /dev/null || exit_code=1
+done
+exit "$exit_code"
+```
+
+Set a timeout on the CI job: the scans of other batches can be ahead in the queue.
+
+The fields and the error bodies are described in the [API contract](docs/DATA_MODEL.md#post-apiscansbatch).
+
 ### Scheduled scans and alerts
 
 The **Scheduled scans** page (`/schedules`, linked from the home page) scans a domain again every day or every week. The first scan starts within a minute, unless others are waiting: scheduled scans run one at a time. Schedules are stored in the database, so a run missed while the application was stopped takes place at the next startup.
@@ -81,7 +124,7 @@ The same operations are available through the API: see [`/api/schedules`](docs/D
 - **Subdomains**: a scan also sends HTTP and HTTPS requests (ports 80 and 443) to up to 30 subdomains found in the certificate logs, and follows their redirects. Some of them can be hosted by third parties. Make sure that your authorization covers them.
 - **Open relay test**: disabled by default, enabled for every scan with `OPEN_RELAY_CHECK=true`. It asks up to 3 mail servers (MX) of the domain to accept a recipient at `example.com`, an external domain, and disconnects before the `DATA` command: no message is sent. The mail server can log the attempt as abuse and block the IP address of the scanner.
 - **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
-- **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan, and the creation of schedules has its own quota of 5 per minute. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
+- **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan, and the creation of schedules has its own quota of 5 per minute. [Batch scans](#batch-scans) have their own quota of 1 batch per minute. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
 
 ### Known limitations
 
@@ -198,6 +241,7 @@ backend/
     schemas.py         Pydantic schemas
     database.py        Async SQLite config
     limiter.py         Rate limiting (slowapi)
+    batch.py           Runs the batch scans, 2 at a time
     scheduler.py       Runs the scheduled scans
     alerts.py          Decides whether a scheduled scan deserves an alert
     webhook.py         Sends the alerts to a Slack-compatible webhook

@@ -123,6 +123,43 @@ Request:  { "domain": "example.com" }
 Response: { "id": "uuid", "domain": "example.com", "status": "pending", "created_at": "..." }
 ```
 
+### POST /api/scans/batch
+Launches one scan per domain, 1 to 20 domains per request. `confirm` is optional and defaults to `false`; `true` is required to scan a homograph domain. Each domain follows the same rules as in `POST /api/scans`: a pasted URL is reduced to its host, and an internationalized domain is converted to Punycode.
+```json
+Request:  { "domains": [{ "domain": "example.com" }, { "domain": "pаypal.com", "confirm": true }] }
+Response: [
+  { "id": "uuid", "domain": "example.com", "status": "pending", "score": null, "grade": null, "created_at": "..." },
+  { "id": "uuid", "domain": "xn--pypal-4ve.com", "status": "pending", "score": null, "grade": null, "created_at": "..." }
+]
+```
+
+A success returns `201` before the scans are over: follow each one with `GET /api/scans/{id}` until its `status` is `completed` or `failed`. The scans are in the order of the request. A domain given several times is scanned once, two spellings with the same Punycode form being the same domain.
+
+A batch is refused as a whole, and no scan is created:
+
+| Code | Cause | Body |
+|------|-------|------|
+| `422` | No domain or more than 20, duplicates included | `detail[].loc` is `["body", "domains"]` |
+| `422` | Invalid domain | One `detail` entry per invalid domain, whose `loc` is `["body", "domains", <index>]`, starting at 0. A missing `domain` field adds `"domain"` at the end |
+| `409` | Homograph domain without `"confirm": true`. Every occurrence of the domain must be confirmed | See below |
+| `429` | More than 1 batch per minute from the same client IP address. Batches refused with a `409` or a `422` do not count, and single scans have a separate quota | `{ "error": "Rate limit exceeded: 1 per 1 minute" }` |
+
+The `409` lists every unconfirmed homograph, with the domain as entered and its Punycode form:
+```json
+{
+  "detail": {
+    "needs_confirmation": true,
+    "domains": [
+      { "explanation": "...", "domain": "pаypal.com", "punycode": "xn--pypal-4ve.com" }
+    ]
+  }
+}
+```
+
+At most 2 batch scans run at a time, all batches together. The others stay `pending` in a queue held in memory, without a maximum size. After a restart of the backend, the scans that were waiting or running are `failed` and are not resumed.
+
+The README has an [example script for CI](../README.md#batch-scans).
+
 ### GET /api/scans/{id}
 ```json
 {
