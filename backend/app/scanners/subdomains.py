@@ -23,6 +23,7 @@ CRT_SH_URL = "https://crt.sh/"
 PROBE_TIMEOUT = 5  # seconds, for the name lookup and for each network operation
 MAX_REDIRECTS = 10
 MAX_PROBED_SUBDOMAINS = 30
+MAX_LISTED_SUBDOMAINS = 20  # in the description of a finding
 
 # The exposure check sends two requests per subdomain.
 EXPOSURE_CONCURRENCY = 10
@@ -46,6 +47,15 @@ TAKEOVER_SIGNATURES = [
     "helpscoutdocs.com",
 ]
 
+# DNS labels that usually name an internal or non-production environment
+INTERNAL_LABELS = frozenset({
+    "staging", "stage", "stg", "preprod", "pre-prod",
+    "dev", "develop", "development",
+    "test", "testing", "qa", "uat", "recette",
+    "sandbox", "demo", "preview",
+    "internal", "intranet", "private", "corp",
+})
+
 
 class SubdomainsScanner(BaseScanner):
     name = "subdomains"
@@ -67,10 +77,10 @@ class SubdomainsScanner(BaseScanner):
         findings.append(FindingData(
             severity="info",
             title=f"{len(subdomains)} subdomain(s) detected via Certificate Transparency",
-            description="List: " + ", ".join(sorted(subdomains)[:20])
-                + (" (and more...)" if len(subdomains) > 20 else ""),
+            description="List: " + _list_names(sorted(subdomains)),
         ))
 
+        _check_internal_names(domain, subdomains, findings)
         await _check_takeover(subdomains, findings)
         await _check_plain_http(subdomains, findings)
 
@@ -115,6 +125,46 @@ async def _fetch_subdomains(domain: str) -> set[str]:
             if sub.endswith(f".{domain}") or sub == domain:
                 subdomains.add(sub)
     return subdomains
+
+
+def _list_names(names: list[str]) -> str:
+    more = " (and more...)" if len(names) > MAX_LISTED_SUBDOMAINS else ""
+    return ", ".join(names[:MAX_LISTED_SUBDOMAINS]) + more
+
+
+def _check_internal_names(
+    domain: str, subdomains: set[str], findings: list[FindingData]
+) -> None:
+    """[8.4] Report the names that reveal an internal or non-production environment.
+
+    Whole labels are compared, and only those on the left of the scanned domain: its own
+    labels say nothing about its subdomains. No request is sent.
+    """
+    internal = sorted(
+        name for name in {sub.lower() for sub in subdomains}
+        if not INTERNAL_LABELS.isdisjoint(name.removesuffix(domain.lower()).split("."))
+    )
+    if not internal:
+        return
+    findings.append(FindingData(
+        severity="medium",
+        # Without count or name: the comparison of two scans identifies a finding by its title.
+        title="Internal subdomains disclosed in Certificate Transparency logs",
+        description=(
+            f"{len(internal)} name(s) in the public Certificate Transparency logs suggest an "
+            f"internal or non-production environment: {_list_names(internal)}. Anyone can read "
+            "these logs to look for less protected targets. The names come from issued "
+            "certificates: this check does not tell whether the hosts still exist or can be "
+            "reached."
+        ),
+        remediation=(
+            "Restrict the access to these environments (VPN, IP allowlist or authentication) and "
+            "remove the DNS records of those no longer used. Names already logged cannot be "
+            "removed: for future hosts, use a wildcard certificate or an internal certificate "
+            "authority to keep their names out of the logs."
+        ),
+        raw_data=json.dumps({"internal_subdomains": internal}),
+    ))
 
 
 # The certificate logs of a domain are public and its DNS records are controlled by its

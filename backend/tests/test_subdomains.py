@@ -288,10 +288,10 @@ async def _scan(*subdomains: str) -> list[FindingData]:
 class TestInternalAddresses:
     @pytest.mark.parametrize("address", INTERNAL)
     async def test_not_contacted(self, fake_dns, web, address):
-        fake_dns({"intranet.example.com": [address]})
+        fake_dns({"office.example.com": [address]})
         sent = web({})
 
-        assert await _scan("intranet.example.com") == []
+        assert await _scan("office.example.com") == []
         assert sent == []
 
     @pytest.mark.parametrize("addresses", [
@@ -603,6 +603,78 @@ def _certificate(directory, hosts: list[str]) -> tuple[str, str]:
         serialization.NoEncryption(),
     ))
     return str(cert_path), str(key_path)
+
+
+# ===================================================================
+# Internal names
+# ===================================================================
+
+
+class TestInternalNames:
+    """[8.4] Names that reveal an internal environment, read from a simulated crt.sh."""
+
+    @pytest.fixture(autouse=True)
+    def _unknown_hosts(self, fake_dns):
+        """No subdomain has an address, so the other checks send no request."""
+        fake_dns({})
+
+    async def _internal(self, *names: str, domain: str = "example.com") -> list[FindingData]:
+        with respx.mock:
+            respx.get("https://crt.sh/").respond(json=[{"name_value": name} for name in names])
+            result = await SubdomainsScanner().scan(domain)
+        findings = [f for f in result.findings if f.severity != "info"]
+        assert result.score == 100 - 10 * len(findings)
+        return findings
+
+    @pytest.mark.parametrize("label", [
+        "staging", "stage", "stg", "preprod", "pre-prod", "dev", "develop", "development",
+        "test", "testing", "qa", "uat", "recette", "sandbox", "demo", "preview", "internal",
+        "intranet", "private", "corp",
+    ])
+    async def test_label(self, label):
+        [finding] = await self._internal(f"{label}.example.com", "www.example.com")
+
+        assert finding.severity == "medium"
+        assert json.loads(finding.raw_data) == {"internal_subdomains": [f"{label}.example.com"]}
+
+    @pytest.mark.parametrize("name, reported", [
+        ("a.dev.example.com", "a.dev.example.com"),
+        ("dev.a.example.com", "dev.a.example.com"),
+        ("*.dev.example.com", "dev.example.com"),
+        ("DEV.example.com", "dev.example.com"),
+    ])
+    async def test_position_and_case(self, name, reported):
+        [finding] = await self._internal(name)
+
+        assert json.loads(finding.raw_data) == {"internal_subdomains": [reported]}
+
+    @pytest.mark.parametrize("name", [
+        "latest.example.com", "contest.example.com", "devices.example.com",
+        "api-dev.example.com", "dev1.example.com", "example.com",
+    ])
+    async def test_partial_label_is_ignored(self, name):
+        assert await self._internal(name) == []
+
+    @pytest.mark.parametrize("domain", ["example.dev", "test.example.com", "dev.test"])
+    async def test_labels_of_the_scanned_domain_are_ignored(self, domain):
+        assert await self._internal(domain, f"www.{domain}", domain=domain) == []
+
+        [finding] = await self._internal(f"www.{domain}", f"qa.{domain}", domain=domain)
+        assert json.loads(finding.raw_data) == {"internal_subdomains": [f"qa.{domain}"]}
+
+    async def test_all_names_in_one_finding(self):
+        """Including those beyond the names displayed and the hosts probed."""
+        internal = [f"z{i:02}.dev.example.com" for i in range(25)]
+        others = [f"a{i:02}.example.com" for i in range(40)]
+
+        [finding] = await self._internal(*reversed(internal), *others)
+
+        assert finding.description.startswith("25 name(s) ")
+        assert ", ".join(internal[:20]) + " (and more...)" in finding.description
+        assert internal[20] not in finding.description
+        assert json.loads(finding.raw_data) == {"internal_subdomains": internal}
+        [single] = await self._internal("dev.example.com")
+        assert single.title == finding.title  # identifies the finding from one scan to the next
 
 
 # ===================================================================

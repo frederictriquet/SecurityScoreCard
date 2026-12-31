@@ -29,6 +29,8 @@ from app.main import app
 from app.limiter import limiter
 from app.models import Scan, ScanModule, Finding, now_utc
 from app.scanners.dns import _probe_open_relay
+from app.scanners.orchestrator import run_scan
+from app.scanners.subdomains import SubdomainsScanner
 from tests.conftest import fake_smtp_server
 
 
@@ -1048,8 +1050,8 @@ class TestPlainHttpSubdomainsIntegration:
     async def test_internal_address_is_not_contacted(self, client, fake_dns):
         page = httpx.Response(200)
         module, requested = await self._subdomains_module(
-            client, fake_dns, {"intranet": (page, page)},
-            addresses={"intranet.exposed-test.com": ["192.168.1.10"]},
+            client, fake_dns, {"office": (page, page)},
+            addresses={"office.exposed-test.com": ["192.168.1.10"]},
         )
 
         assert requested == set()
@@ -1070,6 +1072,89 @@ class TestPlainHttpSubdomainsIntegration:
         [finding] = [f for f in module["findings"] if f["severity"] != "info"]
         assert finding["description"].count("(page, HTTPS available)") == 30
         assert module["score"] == 90
+
+
+# ===================================================================
+# Internal subdomains
+# ===================================================================
+
+
+class TestInternalSubdomainsIntegration:
+    """Check 8.4, from the API request to the API response.
+
+    Only the subdomains module runs. crt.sh is simulated and no subdomain has an address, so
+    the other checks of the module send no request.
+    """
+
+    TITLE = "Internal subdomains disclosed in Certificate Transparency logs"
+
+    @pytest.fixture(autouse=True)
+    def _subdomains_only(self, monkeypatch, fake_dns):
+        monkeypatch.setattr("app.scanners.orchestrator.SCANNERS", [SubdomainsScanner()])
+        fake_dns({})
+
+    async def _scan(self, client, submitted, crt_sh):
+        """Scan a domain with the given crt.sh answer and return the scan and its module."""
+        with respx.mock as router:
+            route = router.get(host="crt.sh")
+            if isinstance(crt_sh, Exception):
+                route.mock(side_effect=crt_sh)
+            else:
+                route.mock(return_value=crt_sh)
+            created = (await client.post("/api/scans", json={"domain": submitted})).json()
+            await run_scan(created["id"], created["domain"])
+            scan = (await client.get(f"/api/scans/{created['id']}")).json()
+        assert scan["status"] == "completed"
+        [module] = scan["modules"]
+        assert module["status"] == "completed"
+        return scan, module
+
+    async def test_internal_names_give_one_medium_finding(self, client, isolated_db):
+        scan, module = await self._scan(client, "https://Example.com/contact", httpx.Response(200, json=[
+            {"name_value": "www.example.com\nlatest.example.com"},
+            {"name_value": "dev.example.com"},
+            {"name_value": "a.staging.example.com"},
+        ]))
+
+        [finding] = [f for f in module["findings"] if f["severity"] != "info"]
+        assert (finding["severity"], finding["title"]) == ("medium", self.TITLE)
+        assert "2 name(s)" in finding["description"]
+        assert "a.staging.example.com, dev.example.com." in finding["description"]
+        assert "latest.example.com" not in finding["description"]
+        assert finding["remediation"]
+        assert (module["score"], scan["score"]) == (90, 90)
+
+        # The API does not expose raw_data: read it from the database.
+        async with isolated_db() as session:
+            raw_data = await session.scalar(
+                select(Finding.raw_data).where(Finding.title == self.TITLE)
+            )
+        assert json.loads(raw_data) == {
+            "internal_subdomains": ["a.staging.example.com", "dev.example.com"]
+        }
+
+    @pytest.mark.parametrize("domain", ["example.com", "example.dev", "test.example.com"])
+    async def test_other_names_cost_nothing(self, client, domain):
+        _, module = await self._scan(client, domain, httpx.Response(200, json=[
+            {"name_value": f"{domain}\nwww.{domain}\nlatest.{domain}"},
+        ]))
+
+        assert [f["severity"] for f in module["findings"]] == ["info"]
+        assert module["score"] == 100
+
+    @pytest.mark.parametrize("crt_sh", [
+        httpx.ConnectTimeout("timed out"),
+        httpx.Response(502, html="<h1>Bad Gateway</h1>"),
+        httpx.Response(200, json={"error": "overloaded"}),
+    ], ids=["timeout", "502", "unexpected-payload"])
+    async def test_crt_sh_failure_costs_nothing(self, client, crt_sh):
+        scan, module = await self._scan(client, "example.com", crt_sh)
+
+        assert [f["severity"] for f in module["findings"]] == ["info"]
+        assert (module["score"], scan["score"]) == (100, 100)
+        [log] = module["logs"]
+        assert log["level"] == "warning"
+        assert "crt.sh" in log["message"]
 
 
 # ===================================================================

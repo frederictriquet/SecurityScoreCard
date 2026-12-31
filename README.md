@@ -14,7 +14,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |
 | **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers, technology detection (CMS, frameworks) | `httpx`, HTML parser, regexes |
 | **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key; network operator and registration country (Team Cymru). Domain: SURBL, URIBL, PhishTank, URLhaus (needs a free Auth-Key), Google Safe Browsing (needs an API key, non-commercial use only), VirusTotal (needs a free API key) | API / DNS |
-| **Subdomains** | Certificate Transparency (crt.sh), takeover detection, subdomains served over HTTP without a redirect to HTTPS | HTTP / HTTPS / DNS |
+| **Subdomains** | Certificate Transparency (crt.sh), takeover detection, subdomains served over HTTP without a redirect to HTTPS, names that reveal an internal environment (`staging`, `dev`, `test`...) | HTTP / HTTPS / DNS |
 | **Leaks (HIBP)** | Data breaches containing email addresses of the domain (needs an API key) | HaveIBeenPwned API |
 | **Ports & WHOIS** | Top 100 ports, dangerous port detection, service identification, WHOIS age/registrar | `nmap`, `python-whois` |
 
@@ -278,7 +278,7 @@ backend/
       tls.py           18 TLS/SSL checks
       headers.py       Headers, cookies, web content, exposed files
       reputation.py    AbuseIPDB / Spamhaus, SURBL / URIBL, PhishTank, URLhaus, Safe Browsing, VirusTotal, Team Cymru
-      subdomains.py    crt.sh, takeover detection, plain HTTP
+      subdomains.py    crt.sh, takeover detection, plain HTTP, internal names
       leaks.py         HaveIBeenPwned
       ports.py         nmap port scan + WHOIS
 frontend/

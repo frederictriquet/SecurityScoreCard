@@ -121,8 +121,17 @@ The country is the one where the address block is registered, not the location o
 - Checks whether some subdomains point to abandoned services (dangling DNS)
 - Findings = subdomains with a CNAME to nonexistent services (potential subdomain takeover)
 - Requests ports 80 and 443 of the subdomains to find those served over unencrypted HTTP (check 8.3)
+- Reports the names that reveal an internal or non-production environment (check 8.4)
 
-Both checks probe the same subdomains: the first 30 in alphabetical order.
+The takeover and plain HTTP checks probe the same subdomains: the first 30 in alphabetical order.
+
+**Internal names check**: a single medium finding lists all the names concerned, among all those returned by crt.sh. A name is reported when one of its labels is in `INTERNAL_LABELS`: `staging`, `stage`, `stg`, `preprod`, `pre-prod`, `dev`, `develop`, `development`, `test`, `testing`, `qa`, `uat`, `recette`, `sandbox`, `demo`, `preview`, `internal`, `intranet`, `private`, `corp`.
+
+- Whole labels are compared, ignoring case: `a.dev.example.com` is reported, `latest.example.com` and `api-dev.example.com` are not
+- The labels of the scanned domain do not count: a scan of `example.dev` does not report `www.example.dev`
+- No request is sent: the finding does not tell whether the hosts still exist or can be reached
+- The description gives the count and the first 20 names, `raw_data` the full list
+- When crt.sh is unavailable, there is no finding and the failure is reported in a warning
 
 **Plain HTTP check**: a single medium finding lists all the subdomains concerned. The result depends on the answer on port 80, after the redirects that stay in HTTP:
 
