@@ -76,16 +76,16 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## Images Docker
+            ## Docker images
 
             ```bash
             docker pull ghcr.io/${{ env.OWNER }}/securityscorecard-backend:${{ github.ref_name }}
             docker pull ghcr.io/${{ env.OWNER }}/securityscorecard-frontend:${{ github.ref_name }}
             ```
 
-            ## Déploiement rapide
+            ## Quick deployment
 
             ```bash
-            # Mettre à jour docker-compose.yml avec les images GHCR puis :
+            # Set the GHCR images in docker-compose.yml, then:
             docker compose pull && docker compose up -d
             ```
