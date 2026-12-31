@@ -67,6 +67,8 @@
 - Each scanner is independent and writes its results to the DB
 - A failing scanner does not prevent the others from running
 - Computes the global score at the end
+- Stores the warnings and errors logged by each scanner in `scan_logs` (`scanners/log_capture.py`). A context variable tells which module a record belongs to, so blocking code must run through `asyncio.to_thread`: `loop.run_in_executor` does not propagate the context, and its logs would not be stored.
+- A scanner logs a warning for each check it could not perform (service unreachable, blocked port, missing tool, HTTP 429 or 5xx), in words the user can understand. A negative answer (NXDOMAIN, no record, 403, 404) is a result and stays below `WARNING`. A check made of repeated probes logs a single message, through `log_failed_probes` (`scanners/base.py`).
 
 ### Scheduler (`scheduler.py`)
 
@@ -137,7 +139,7 @@ SQLAlchemy async with aiosqlite. At startup, `init_db` creates the missing table
 | Component | Role |
 |-----------|------|
 | `ScoreGauge.svelte` | Circular A-F gauge with color |
-| `ModuleCard.svelte` | Module card (name, score, findings) |
+| `ModuleCard.svelte` | Module card (name, score, findings), with a collapsible "Diagnostics" panel listing the logs of the module |
 | `FindingRow.svelte` | Finding detail row (severity, description) |
 | `ScanStatus.svelte` | Status badge (pending/running/completed/failed) |
 | `HomographWarning.svelte` | Confirmation asked before scanning or scheduling a homograph domain |

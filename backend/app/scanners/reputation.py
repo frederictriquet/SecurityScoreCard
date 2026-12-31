@@ -8,7 +8,14 @@ import dns.exception
 import dns.resolver
 import dns.asyncresolver
 
-from app.scanners.base import BaseScanner, ScanResult, FindingData
+from app.scanners.base import (
+    BaseScanner,
+    FindingData,
+    ScanResult,
+    describe_error,
+    is_unknown_host,
+    log_failed_probes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,12 +92,19 @@ def _resolve_ips(domain: str) -> list[str]:
         results = socket.getaddrinfo(domain, None)
         return [str(r[4][0]) for r in results]
     except OSError as exc:
-        logger.debug("reputation: IP resolution failed for %s: %s", domain, exc)
+        if is_unknown_host(exc):
+            logger.debug("reputation: %s has no IP address", domain)
+        else:
+            logger.warning(
+                "reputation: IP blocklists not checked, address lookup of %s failed: %s",
+                domain, describe_error(exc),
+            )
         return []
 
 
 async def _check_abuseipdb(ips: list[str], api_key: str, findings: list) -> None:
     headers = {"Key": api_key, "Accept": "application/json"}
+    failures: dict[str, BaseException | str] = {}
     async with httpx.AsyncClient(timeout=10) as client:
         for ip in ips:
             try:
@@ -99,7 +113,11 @@ async def _check_abuseipdb(ips: list[str], api_key: str, findings: list) -> None
                     params={"ipAddress": ip, "maxAgeInDays": 90},
                     headers=headers,
                 )
-                data = resp.json().get("data", {})
+                payload = resp.json()
+                if "data" not in payload:
+                    # Rejected key, exhausted quota...
+                    failures[ip] = f"no result returned (HTTP {resp.status_code})"
+                data = payload.get("data", {})
                 score = data.get("abuseConfidenceScore", 0)
                 reports = data.get("totalReports", 0)
 
@@ -121,11 +139,12 @@ async def _check_abuseipdb(ips: list[str], api_key: str, findings: list) -> None
                     remediation="Contact the hosting provider or consider changing the IP.",
                 ))
             except (httpx.HTTPError, ValueError) as exc:
-                logger.warning("reputation: AbuseIPDB check failed for %s: %s", ip, exc)
-                continue
+                failures[ip] = exc
+    log_failed_probes(logger, "reputation: AbuseIPDB check", failures, len(set(ips)))
 
 
 def _check_spamhaus_dns(ips: list[str], findings: list) -> None:
+    failures: dict[str, BaseException | str] = {}
     for ip in ips:
         if ":" in ip:
             continue  # IPv6 not supported by Spamhaus ZEN via simple lookup
@@ -140,10 +159,11 @@ def _check_spamhaus_dns(ips: list[str], findings: list) -> None:
                 description="The IP is present in Spamhaus blocklists (spam, malware, or compromise).",
                 remediation="Check the IP at https://check.spamhaus.org and request removal if legitimate.",
             ))
-        except socket.gaierror:
-            pass  # NXDOMAIN = not in the list, which is good
         except OSError as exc:
-            logger.debug("reputation: Spamhaus lookup failed for %s: %s", ip, exc)
+            # NXDOMAIN = not in the list, which is good
+            if not is_unknown_host(exc):
+                failures[ip] = exc
+    log_failed_probes(logger, "reputation: Spamhaus check", failures, len(set(ips)))
 
 
 def _registrable_domain(domain: str) -> str:
@@ -176,7 +196,9 @@ async def _query_dnsbl(
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         return []  # not listed
     except dns.exception.DNSException as exc:
-        logger.debug("reputation: DNSBL lookup failed for %s: %s", fqdn, exc)
+        logger.warning(
+            "reputation: blocklist lookup failed for %s: %s", fqdn, describe_error(exc)
+        )
         return None  # timeout / DNS error -> undetermined
 
 
@@ -222,8 +244,13 @@ async def _check_surbl_uribl(domain: str, findings: list[FindingData]) -> None:
         fqdn = f"{registrable}.{entry['zone']}"
         responses = await _query_dnsbl(resolver, fqdn)
         if responses is None:
-            continue  # lookup failed, skip silently
+            continue  # lookup failed, already logged
         listed, sublists, refused = _decode_dnsbl(responses, entry["bits"])
+        if refused:
+            logger.warning(
+                "reputation: %s refused the query for %s, usually because of rate limiting",
+                entry["name"], registrable,
+            )
         if listed:
             listed_on.append((entry["name"], sublists))
         elif refused:
@@ -290,10 +317,17 @@ async def _check_phishtank(domain: str, findings: list[FindingData]) -> None:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(PHISHTANK_URL, data=data)
         if resp.status_code != 200:
-            return  # rate-limited (429/509) or server error -> indeterminate
-        results = resp.json().get("results", {})
+            # rate-limited (429/509) or server error -> indeterminate
+            logger.warning(
+                "reputation: PhishTank check failed for %s: HTTP %s", url, resp.status_code
+            )
+            return
+        payload = resp.json()
+        if "results" not in payload:
+            logger.warning("reputation: PhishTank check failed for %s: no result returned", url)
+        results = payload.get("results", {})
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("reputation: PhishTank check failed for %s: %s", url, exc)
+        logger.warning("reputation: PhishTank check failed for %s: %s", url, describe_error(exc))
         return  # network error / timeout / unparseable body -> indeterminate
 
     if not (

@@ -17,8 +17,9 @@ from app.scanners.orchestrator import run_scan
 
 router = APIRouter(prefix="/api/scans", tags=["scans"])
 
-SCAN_WITH_MODULES = (
-    selectinload(Scan.modules).selectinload(ScanModule.findings)
+SCAN_WITH_MODULES = selectinload(Scan.modules).options(
+    selectinload(ScanModule.findings),
+    selectinload(ScanModule.logs),
 )
 
 
@@ -219,7 +220,7 @@ async def rescan_in_place(
         )
 
     # We now exclusively own the scan: drop the previous run's modules (their
-    # findings cascade) and reset the scan's result fields before re-running.
+    # findings and logs cascade) and reset the scan's result fields before re-running.
     for module in scan.modules:
         await db.delete(module)
 

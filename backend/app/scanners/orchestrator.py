@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from app.database import AsyncSessionLocal
-from app.models import Scan, ScanModule, Finding
+from app.models import Scan, ScanLog, ScanModule, Finding
 from app.scanners.base import BaseScanner
 from app.scanners.dns import DnsScanner
 from app.scanners.tls import TlsScanner
@@ -14,6 +14,7 @@ from app.scanners.headers import HeadersScanner
 from app.scanners.reputation import ReputationScanner
 from app.scanners.subdomains import SubdomainsScanner
 from app.scanners.leaks import LeaksScanner
+from app.scanners.log_capture import capture_logs
 from app.scanners.ports import PortsScanner
 
 logger = logging.getLogger(__name__)
@@ -65,35 +66,49 @@ async def run_single_scanner(scanner: BaseScanner, domain: str, scan_id: str) ->
         module.started_at = datetime.now(timezone.utc)
         await session.commit()
 
-        try:
-            scan_result = await scanner.scan(domain)
+        with capture_logs() as logs:
+            try:
+                scan_result = await scanner.scan(domain)
 
-            for f in scan_result.findings:
+                for f in scan_result.findings:
+                    session.add(Finding(
+                        module_id=module.id,
+                        severity=f.severity,
+                        title=f.title,
+                        description=f.description,
+                        remediation=f.remediation,
+                        raw_data=f.raw_data,
+                    ))
+
+                module.score = scan_result.score
+                module.status = "completed"
+            except Exception as exc:
+                # Deliberately broad: a failing scanner (including programming
+                # errors that scanners no longer swallow) must not prevent the
+                # other scanners from completing the scan.
+                logger.exception(
+                    "Scanner %s failed for %s: %s: %s",
+                    scanner.name, domain, type(exc).__name__, exc,
+                )
+                module.status = "failed"
+                module.score = 0
                 session.add(Finding(
                     module_id=module.id,
-                    severity=f.severity,
-                    title=f.title,
-                    description=f.description,
-                    remediation=f.remediation,
-                    raw_data=f.raw_data,
+                    severity="info",
+                    title="Scan failed",
+                    description=str(exc),
                 ))
 
-            module.score = scan_result.score
-            module.status = "completed"
-        except Exception as exc:
-            # Deliberately broad: a failing scanner (including programming
-            # errors that scanners no longer swallow) must not prevent the
-            # other scanners from completing the scan.
-            logger.exception("Scanner %s failed for %s: %s", scanner.name, domain, exc)
-            module.status = "failed"
-            module.score = 0
-            session.add(Finding(
+        session.add_all(
+            ScanLog(
                 module_id=module.id,
-                severity="info",
-                title="Scan failed",
-                description=str(exc),
-            ))
-
+                level=entry.level,
+                logger=entry.logger,
+                message=entry.message,
+                created_at=entry.created_at,
+            )
+            for entry in logs.entries()
+        )
         module.completed_at = datetime.now(timezone.utc)
         await session.commit()
 

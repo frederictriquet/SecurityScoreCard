@@ -1,4 +1,7 @@
+import logging
+import socket
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 
@@ -9,6 +12,10 @@ SEVERITY_DEDUCTIONS = {
     "low": 5,
     "info": 0,
 }
+
+
+# A failed check names at most this many of its failed probes.
+MAX_PROBES_SHOWN = 5
 
 
 @dataclass
@@ -41,3 +48,53 @@ class BaseScanner(ABC):
     async def scan(self, domain: str) -> ScanResult:
         """Run the scan for the given domain."""
         ...
+
+
+# Logs of the checks that could not be performed. They are stored with the scan and
+# shown to the user, so only a check left without an answer deserves a warning. A
+# negative answer (unknown host, no such record, 404) is a result like any other.
+
+
+def describe_error(exc: BaseException) -> str:
+    """Cause of a failure, for a log. Timeouts often carry an empty message."""
+    if not str(exc) and isinstance(exc, TimeoutError):
+        return "timed out"
+    return str(exc) or type(exc).__name__
+
+
+def is_unknown_host(exc: BaseException | None) -> bool:
+    """Whether a network error means that the host has no address.
+
+    HTTP clients wrap the original error, hence the walk through the causes.
+    """
+    seen: set[int] = set()  # causes can form a loop
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, socket.gaierror):
+            return exc.errno in (socket.EAI_NONAME, socket.EAI_NODATA)
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def log_failed_probes(
+    logger: logging.Logger,
+    check: str,
+    failures: Mapping[str, BaseException | str],
+    total: int,
+) -> None:
+    """Log one warning for all the failed probes of a check, none without failure.
+
+    ``failures`` maps each probe (path, host, selector...) to its cause.
+    """
+    if not failures:
+        return
+    names = list(failures)
+    shown = ", ".join(names[:MAX_PROBES_SHOWN])
+    if len(names) > MAX_PROBES_SHOWN:
+        shown += f" and {len(names) - MAX_PROBES_SHOWN} more"
+    cause = failures[names[-1]]
+    logger.warning(
+        "%s incomplete: %d of %d probes failed (%s), last error: %s",
+        check, len(names), total, shown,
+        cause if isinstance(cause, str) else describe_error(cause),
+    )

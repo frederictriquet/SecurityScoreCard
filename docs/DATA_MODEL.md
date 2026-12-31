@@ -45,6 +45,18 @@
 └─────────────────────────────────┘
 
 ┌─────────────────────────────────┐
+│           scan_logs             │
+├─────────────────────────────────┤
+│ id          TEXT (UUID) PK      │
+│ module_id   TEXT FK             │
+│             → scan_modules.id   │
+│ level       TEXT (enum)         │
+│ logger      TEXT                │
+│ message     TEXT                │
+│ created_at  DATETIME            │
+└─────────────────────────────────┘
+
+┌─────────────────────────────────┐
 │        scan_schedules           │
 ├─────────────────────────────────┤
 │ id          TEXT (UUID) PK      │
@@ -63,12 +75,19 @@
 
 `scans.scheduled` is true for a scan launched by the scheduler, which is deleted after 90 days unless it is the last one of its schedule or the reference of the next alert decision. Re-running it in place sets it to false.
 
+`scan_logs` (N:1 with `scan_modules`) holds what the `app.scanners` loggers emitted at level WARNING or above while the module was running, crashes included. The logs are written when the module ends, and deleted with it: a deletion, a purge or a re-run in place removes them.
+
+- At most 100 logs are kept per module, the most recent ones. When older ones were dropped, a first entry gives their number.
+- A message is limited to 1,000 characters and ends with `… [truncated]` when it was cut.
+- Tracebacks are not stored: a crash keeps the type and the message of the exception. The values of the API keys and of `ALERT_WEBHOOK_URL` are replaced with `[redacted]`.
+
 ## Enums
 
 ```
 scan.status     : pending | running | completed | failed
 scan_module.name: dns | tls | headers | reputation | subdomains | leaks
 finding.severity: critical | high | medium | low | info
+scan_log.level  : warning | error | critical
 scan_schedule.frequency        : daily | weekly
 scan_schedule.last_alert_status: sent | failed | not_configured (null until a scan deserves an alert)
 ```
@@ -125,11 +144,20 @@ Response: { "id": "uuid", "domain": "example.com", "status": "pending", "created
           "description": "p=none does not protect against spoofing",
           "remediation": "Switch to p=quarantine or p=reject"
         }
+      ],
+      "logs": [
+        {
+          "level": "warning",
+          "message": "...",
+          "created_at": "..."
+        }
       ]
     }
   ]
 }
 ```
+
+`logs` is sorted by date, oldest first. It is empty for a module that logged nothing, is still running, or was scanned before the logs were stored.
 
 ### GET /api/scans
 ```json

@@ -14,7 +14,7 @@ SecurityScoreCard/
 │   ├── app/
 │   │   ├── main.py                  # FastAPI app + CORS + router mounting
 │   │   ├── database.py              # Engine async SQLAlchemy + session
-│   │   ├── models.py                # SQLAlchemy models (Scan, ScanModule, Finding, ScanSchedule)
+│   │   ├── models.py                # SQLAlchemy models (Scan, ScanModule, Finding, ScanLog, ScanSchedule)
 │   │   ├── schemas.py               # Pydantic schemas (request/response)
 │   │   ├── scheduler.py             # Background loop that runs the scheduled scans
 │   │   ├── alerts.py                # Decides whether a scheduled scan deserves an alert
@@ -25,6 +25,7 @@ SecurityScoreCard/
 │   │   └── scanners/
 │   │       ├── base.py              # BaseScanner + ScanResult dataclass
 │   │       ├── orchestrator.py      # Runs the scanners in parallel
+│   │       ├── log_capture.py       # Collects the scanner logs, stored with each module
 │   │       ├── dns.py
 │   │       ├── tls.py
 │   │       ├── headers.py

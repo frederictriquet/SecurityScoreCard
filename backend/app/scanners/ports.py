@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 
-from app.scanners.base import BaseScanner, ScanResult, FindingData
+from app.scanners.base import BaseScanner, ScanResult, FindingData, describe_error
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,11 @@ DANGEROUS_PORTS = {
     27017: "MongoDB",
 }
 
+# How registries word the answer for a domain they do not know.
+_WHOIS_NOT_FOUND = re.compile(
+    r"not found|no match|no entries|no object|no data|does not exist", re.IGNORECASE
+)
+
 
 def is_available() -> bool:
     return os.path.isfile(NMAP_PATH) and os.access(NMAP_PATH, os.X_OK)
@@ -48,6 +54,9 @@ class PortsScanner(BaseScanner):
         whois_task = _check_whois(domain, findings)
 
         if not is_available():
+            logger.warning(
+                "ports: open ports of %s not checked, nmap is not installed at %s", domain, NMAP_PATH
+            )
             await whois_task
             return ScanResult.from_findings(findings)
 
@@ -119,7 +128,7 @@ async def _run_nmap(domain: str) -> list[dict] | None:
         return _parse_nmap_xml(xml_path)
 
     except (asyncio.TimeoutError, OSError) as exc:
-        logger.warning("ports: nmap scan failed for %s: %s", domain, exc)
+        logger.warning("ports: nmap scan failed for %s: %s", domain, describe_error(exc))
         return None
     finally:
         try:
@@ -162,6 +171,12 @@ def _parse_nmap_xml(xml_path: str) -> list[dict]:
 
                 ports.append(port_data)
 
+        hosts = root.find("runstats/hosts")
+        if hosts is not None and hosts.get("up") == "0":
+            logger.warning(
+                "ports: open ports not checked, nmap got no response from the host or could not resolve it"
+            )
+
     except (ET.ParseError, FileNotFoundError) as exc:
         logger.warning("ports: could not parse nmap XML output: %s", exc)
 
@@ -170,10 +185,9 @@ def _parse_nmap_xml(xml_path: str) -> list[dict]:
 
 async def _check_whois(domain: str, findings: list[FindingData]) -> None:
     """Retrieves WHOIS info and flags recently created domains."""
-    loop = asyncio.get_event_loop()
     try:
         info = await asyncio.wait_for(
-            loop.run_in_executor(None, _whois_sync, domain),
+            asyncio.to_thread(_whois_sync, domain),
             timeout=15,
         )
         if info is None:
@@ -206,20 +220,21 @@ async def _check_whois(domain: str, findings: list[FindingData]) -> None:
             ))
 
     except (asyncio.TimeoutError, OSError) as exc:
-        logger.debug("ports: WHOIS lookup failed for %s: %s", domain, exc)
+        logger.warning("ports: WHOIS lookup failed for %s: %s", domain, describe_error(exc))
 
 
 def _whois_sync(domain: str) -> dict | None:
-    """Blocking WHOIS query (to be run in an executor)."""
+    """Blocking WHOIS query (to be run in a thread)."""
     try:
         import whois
     except ImportError:
-        logger.debug("ports: whois library not installed, skipping WHOIS for %s", domain)
+        logger.warning("ports: WHOIS lookup of %s skipped, the whois library is missing", domain)
         return None
 
     try:
         w = whois.whois(domain)
         if not w or not w.domain_name:
+            _log_missing_whois(domain, str(w.text) if w else "")
             return None
 
         from datetime import datetime
@@ -247,7 +262,20 @@ def _whois_sync(domain: str) -> dict | None:
             "expiration_date": expiration,
             "age_days": age_days,
         }
-    except (whois.parser.PywhoisError, OSError, ValueError) as exc:
-        # PywhoisError covers "no match" answers; OSError the network layer.
-        logger.debug("ports: WHOIS query failed for %s: %s", domain, exc)
+    except whois.parser.PywhoisError as exc:
+        # Carries the answer of the registry, usually "no match".
+        _log_missing_whois(domain, str(exc))
         return None
+    except (OSError, ValueError) as exc:
+        logger.warning("ports: WHOIS query failed for %s: %s", domain, describe_error(exc))
+        return None
+
+
+def _log_missing_whois(domain: str, answer: str) -> None:
+    """Log a WHOIS answer without domain data, as a warning unless the domain is unknown."""
+    if _WHOIS_NOT_FOUND.search(answer):
+        logger.debug("ports: no WHOIS record for %s", domain)
+        return
+    # The whole answer can be pages of legal notices.
+    first_line = next(iter(answer.strip().splitlines()), "empty answer")
+    logger.warning("ports: no usable WHOIS data for %s: %s", domain, first_line)

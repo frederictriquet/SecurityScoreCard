@@ -10,7 +10,9 @@ from sqlalchemy import select, update
 import app.database as _db
 from app.limiter import limiter
 from app.main import app
-from app.models import Scan, ScanSchedule
+from app.models import Scan, ScanLog, ScanModule, ScanSchedule
+from app.scanners import orchestrator
+from app.scanners.base import BaseScanner, ScanResult
 
 DAY = timedelta(hours=24)
 WEEK = timedelta(days=7)
@@ -331,6 +333,7 @@ class TestUpgradeExistingDatabase:
         monkeypatch.setattr(
             _db, "AsyncSessionLocal", _db.async_sessionmaker(engine, expire_on_commit=False)
         )
+        monkeypatch.setattr(orchestrator, "AsyncSessionLocal", _db.AsyncSessionLocal)
         yield path
         await engine.dispose()
 
@@ -354,6 +357,47 @@ class TestUpgradeExistingDatabase:
         assert scan["modules"][0]["findings"][0]["title"] == "DMARC policy too permissive"
         assert (await _create(client)).status_code == 201
         assert (await _create(client)).status_code == 409
+
+    async def test_scans_store_their_logs(self, legacy_db, client, monkeypatch):
+        """New scans, and re-runs of scans that predate the logs, both store them."""
+
+        class BrokenScanner(BaseScanner):
+            name = "dns"
+            weight = 1.0
+
+            async def scan(self, domain: str) -> ScanResult:
+                raise RuntimeError(f"cannot scan {domain}")
+
+        monkeypatch.setattr(orchestrator, "SCANNERS", [BrokenScanner()])
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            _dump(legacy_db, ("scan_logs",))
+
+        await _db.init_db()
+
+        assert _dump(legacy_db, ("scan_logs",)) == {"scan_logs": []}
+        created = await client.post("/api/scans", json={"domain": "new.com"})
+        assert created.status_code == 201
+        assert (await client.post("/api/scans/s1/rescan")).status_code == 200
+        assert (await client.delete("/api/scans/s2")).status_code == 204
+
+        async with _db.AsyncSessionLocal() as session:
+            rows = await session.execute(
+                select(Scan.domain, Scan.status, ScanLog.message)
+                .join(ScanModule, ScanModule.scan_id == Scan.id)
+                .join(ScanLog, ScanLog.module_id == ScanModule.id)
+                .order_by(Scan.domain)
+            )
+            assert [tuple(row) for row in rows] == [
+                (domain, "completed", f"Scanner dns failed for {domain}: RuntimeError: cannot scan {domain}")
+                for domain in ("example.com", "new.com")
+            ]
+
+    async def test_scan_older_than_the_logs_returns_empty_lists(self, legacy_db, client):
+        await _db.init_db()
+
+        read = await client.get("/api/scans/s1")
+        assert read.status_code == 200
+        assert [(m["name"], m["logs"]) for m in read.json()["modules"]] == [("dns", [])]
 
     async def test_schedules_survive_a_restart(self, legacy_db, client):
         await _db.init_db()

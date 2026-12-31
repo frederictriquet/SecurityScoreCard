@@ -137,8 +137,8 @@ async def _purge_old_scans() -> None:
                 reference = await get_reference_scan(session, scan.domain)
                 if reference is not None and reference.id == scan.id:
                     continue
-            # Through the ORM, which cascades to the modules and findings: SQLite
-            # does not enforce ON DELETE CASCADE by default.
+            # Through the ORM, which cascades to the modules, findings and logs:
+            # SQLite does not enforce ON DELETE CASCADE by default.
             await session.delete(scan)
         await session.commit()
 

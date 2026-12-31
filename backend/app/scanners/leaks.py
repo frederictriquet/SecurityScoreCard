@@ -27,7 +27,7 @@ class LeaksScanner(BaseScanner):
         # in its error message, which would expose the key.
         api_key = os.getenv("HIBP_API_KEY", "").strip()
         if not api_key:
-            logger.debug("leaks: HIBP_API_KEY not set, %s not checked", domain)
+            logger.warning("leaks: breaches of %s not checked, HIBP_API_KEY is not set", domain)
             return _unverified(
                 "HIBP: check not performed (no API key)",
                 "Data breaches were not checked, because Have I Been Pwned requires an API key "

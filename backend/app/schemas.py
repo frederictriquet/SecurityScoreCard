@@ -142,12 +142,28 @@ class ScanCreate(BaseModel):
         return data
 
 
+def _as_utc(value: datetime) -> datetime:
+    """Restores the UTC offset, which SQLite drops when storing a datetime."""
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
+
+
 class FindingOut(BaseModel):
     id: str
     severity: str
     title: str
     description: str
     remediation: str | None
+
+    model_config = {"from_attributes": True}
+
+
+class ScanLogOut(BaseModel):
+    level: str
+    message: str
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -161,6 +177,7 @@ class ScanModuleOut(BaseModel):
     started_at: datetime | None
     completed_at: datetime | None
     findings: list[FindingOut] = []
+    logs: list[ScanLogOut] = []  # oldest first
 
     model_config = {"from_attributes": True}
 
@@ -218,14 +235,6 @@ class ScanComparison(BaseModel):
 
 
 ScheduleFrequency = Literal["daily", "weekly"]
-
-
-def _as_utc(value: datetime) -> datetime:
-    """Restores the UTC offset, which SQLite drops when storing a datetime."""
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-
-
-UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
 
 
 class ScheduleCreate(ScanCreate):

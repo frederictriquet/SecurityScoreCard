@@ -9,8 +9,10 @@ import pytest
 from unittest.mock import AsyncMock, patch
 
 import dns.exception
+import dns.rcode
 import dns.resolver
 import dns.asyncresolver
+from dns.xfr import TransferError
 
 from app.scanners.dns import DnsScanner, MxProbeResult, _probe_open_relay
 from app.scanners.base import FindingData
@@ -1060,11 +1062,16 @@ class TestAxfr:
 
         assert len(findings) == 0
 
-    def test_try_axfr_returns_false_on_error(self):
-        """_try_axfr returns False if the transfer fails."""
+    def test_try_axfr_tells_a_refusal_from_a_failure(self):
+        """False if the server refuses the transfer, an exception if it does not answer."""
         from app.scanners.dns import _try_axfr
-        with patch("app.scanners.dns.dns.query.xfr", side_effect=ConnectionRefusedError("refused")):
+        with patch("app.scanners.dns.dns.query.xfr", side_effect=TransferError(dns.rcode.REFUSED)):
             assert _try_axfr("ns.example.com", "example.com") is False
+        with (
+            patch("app.scanners.dns.dns.query.xfr", side_effect=ConnectionRefusedError("refused")),
+            pytest.raises(ConnectionRefusedError),
+        ):
+            _try_axfr("ns.example.com", "example.com")
 
 
 # ===================================================================

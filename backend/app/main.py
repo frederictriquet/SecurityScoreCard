@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,6 +10,12 @@ from app import scheduler
 from app.database import init_db
 from app.limiter import limiter
 from app.routers import scans, schedules
+
+
+# Uvicorn only configures its own loggers. Without a root handler, Python prints
+# the warnings itself, but not those of a logger that has a handler, such as the
+# one that stores the scanner logs: they would vanish from the container output.
+logging.basicConfig()
 
 
 @asynccontextmanager

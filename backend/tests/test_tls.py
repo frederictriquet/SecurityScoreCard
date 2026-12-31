@@ -781,7 +781,7 @@ class TestParseCertDerFallback:
 
 class TestGetCertInfo:
     async def test_delegates_to_fetch_cert_sync(self):
-        """_get_cert_info calls _fetch_cert_sync via run_in_executor."""
+        """_get_cert_info runs _fetch_cert_sync in a thread."""
         expected = {"protocol": "TLSv1.3", "cipher": "AES256", "verified": True}
 
         with patch("app.scanners.tls._fetch_cert_sync", return_value=expected) as mock:

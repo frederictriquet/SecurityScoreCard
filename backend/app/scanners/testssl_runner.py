@@ -2,10 +2,13 @@
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 
 from app.scanners.base import FindingData
+
+logger = logging.getLogger(__name__)
 
 TESTSSL_PATH = os.environ.get("TESTSSL_PATH", "/opt/testssl/testssl.sh")
 TIMEOUT = 120  # max seconds for a full run
@@ -145,6 +148,10 @@ def is_available() -> bool:
 async def run_testssl(domain: str) -> list[FindingData]:
     """Runs testssl.sh and returns the findings. Empty list if unavailable."""
     if not is_available():
+        logger.warning(
+            "tls: vulnerability checks of %s skipped, testssl.sh is not installed at %s",
+            domain, TESTSSL_PATH,
+        )
         return []
 
     findings: list[FindingData] = []
@@ -173,12 +180,19 @@ async def run_testssl(domain: str) -> list[FindingData]:
             results = json.load(f)
 
         for entry in results:
+            _log_scan_problem(entry, domain)
             _process_entry(entry, findings)
 
     except asyncio.TimeoutError:
-        pass
-    except (json.JSONDecodeError, FileNotFoundError):
-        pass
+        logger.warning(
+            "tls: vulnerability checks of %s abandoned, testssl.sh did not finish within %s seconds",
+            domain, TIMEOUT,
+        )
+    except (json.JSONDecodeError, FileNotFoundError) as exc:
+        logger.warning(
+            "tls: vulnerability checks of %s not performed, the output of testssl.sh is unreadable: %s",
+            domain, exc,
+        )
     finally:
         try:
             os.unlink(json_path)
@@ -189,6 +203,20 @@ async def run_testssl(domain: str) -> list[FindingData]:
 
 
 # ---------- Parsing ----------
+
+
+def _log_scan_problem(entry: dict, domain: str) -> None:
+    """Log the problems that testssl.sh reports about its own run.
+
+    An unreachable server, for instance, yields valid output without any result.
+    """
+    if entry.get("id") == "scanProblem" or (
+        entry.get("id") == "scanTime" and entry.get("severity") == "WARN"
+    ):
+        logger.warning(
+            "tls: vulnerability checks of %s may be incomplete, testssl.sh reported: %s",
+            domain, entry.get("finding", ""),
+        )
 
 
 def _process_entry(entry: dict, findings: list[FindingData]) -> None:

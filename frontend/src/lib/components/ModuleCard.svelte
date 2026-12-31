@@ -21,6 +21,15 @@
 
   $: findingsCount = module.findings?.length ?? 0;
 
+  // What the scanner reported while running: mostly checks it could not perform.
+  $: logs = module.logs ?? [];
+  // Kept here so that the panel stays open when the card is collapsed and expanded.
+  let diagnosticsOpen = false;
+
+  function formatTime(iso) {
+    return new Date(iso).toLocaleTimeString('en-US');
+  }
+
   $: scoreColor =
     module.score == null  ? '#6b7280'
     : module.score >= 90  ? '#22c55e'
@@ -57,6 +66,9 @@
         {#if collapsed && findingsCount > 0}
           <span class="badge-count">{findingsCount} finding{findingsCount > 1 ? 's' : ''}</span>
         {/if}
+        {#if logs.length > 0}
+          <span class="badge-diag">{logs.length} diagnostic{logs.length > 1 ? 's' : ''}</span>
+        {/if}
       </div>
     </div>
     <div class="score-block">
@@ -78,7 +90,26 @@
         {/each}
       </div>
     {:else if module.status === 'completed'}
-      <p class="no-findings">No issues found</p>
+      {#if logs.length > 0}
+        <p class="no-findings incomplete">Some checks could not be performed, see Diagnostics</p>
+      {:else}
+        <p class="no-findings">No issues found</p>
+      {/if}
+    {/if}
+
+    {#if logs.length > 0}
+      <details class="diagnostics" bind:open={diagnosticsOpen}>
+        <summary>Diagnostics ({logs.length})</summary>
+        <ul>
+          {#each logs as log}
+            <li>
+              <span class="log-level" class:log-error={log.level !== 'warning'}>{log.level}</span>
+              <time datetime={log.created_at}>{formatTime(log.created_at)}</time>
+              <p>{log.message}</p>
+            </li>
+          {/each}
+        </ul>
+      </details>
     {/if}
   {/if}
 </div>
@@ -151,4 +182,44 @@
     border-top: 1px solid #374151;
     margin: 0;
   }
+  .no-findings.incomplete { color: #fbbf24; }
+
+  .badge-diag {
+    font-size: 0.65rem; font-weight: 600; padding: 1px 6px;
+    border-radius: 4px; border: 1px solid #92400e; color: #fbbf24;
+  }
+
+  .diagnostics {
+    border-top: 1px solid #374151;
+    font-size: 0.8rem;
+  }
+  .diagnostics summary {
+    padding: 10px 16px;
+    color: #9ca3af;
+    cursor: pointer;
+    user-select: none;
+  }
+  .diagnostics summary:hover { background: #263548; }
+  .diagnostics ul {
+    list-style: none;
+    margin: 0;
+    padding: 0 16px 12px;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  .diagnostics li { padding: 6px 0; }
+  .diagnostics li + li { border-top: 1px solid #374151; }
+  .diagnostics p {
+    margin: 4px 0 0;
+    color: #d1d5db;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .diagnostics time { color: #6b7280; margin-left: 6px; }
+  .log-level {
+    font-size: 0.65rem; font-weight: 700;
+    text-transform: uppercase;
+    color: #fbbf24;
+  }
+  .log-level.log-error { color: #f87171; }
 </style>

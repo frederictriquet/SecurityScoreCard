@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from app.scanners.base import BaseScanner, ScanResult, FindingData
+from app.scanners.base import BaseScanner, ScanResult, FindingData, describe_error
 from app.scanners.testssl_runner import run_testssl
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,10 @@ class TlsScanner(BaseScanner):
         try:
             cert_info = await _get_cert_info(domain)
         except Exception as exc:
+            logger.warning(
+                "tls: certificate and protocol of %s not checked, TLS connection failed: %s",
+                domain, describe_error(exc),
+            )
             findings.append(FindingData(
                 severity="critical",
                 title="TLS connection failed",
@@ -66,7 +70,7 @@ class TlsScanner(BaseScanner):
 
 
 async def _get_cert_info(domain: str) -> dict:
-    return await asyncio.get_event_loop().run_in_executor(None, _fetch_cert_sync, domain)
+    return await asyncio.to_thread(_fetch_cert_sync, domain)
 
 
 def _fetch_cert_sync(domain: str) -> dict:
@@ -149,6 +153,7 @@ def _parse_cert_der(der_bytes: bytes) -> dict:
         }
     except ImportError:
         # Fallback without cryptography — cannot extract key_size/sig_algo
+        logger.warning("tls: certificate not analyzed, the cryptography library is missing")
         return {
             "not_after": datetime.now(timezone.utc),
             "issuer_cn": "",
@@ -330,7 +335,9 @@ async def _check_hsts_preload(domain: str) -> list[FindingData]:
             data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
         # Network error, timeout or invalid response: do not break the scan
-        logger.warning("tls: HSTS preload check failed for %s: %s", domain, exc)
+        logger.warning(
+            "tls: HSTS preload check failed for %s: %s", domain, describe_error(exc)
+        )
         return findings
 
     status = data.get("status") if isinstance(data, dict) else None

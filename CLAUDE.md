@@ -18,6 +18,7 @@ backend/          → FastAPI + SQLAlchemy async + aiosqlite (Python 3.12)
     scanners/     → Scan modules (one file per category)
       base.py         → Abstract BaseScanner class
       orchestrator.py → Runs all scanners, computes the score
+      log_capture.py  → Collects the scanner logs per module (table scan_logs)
       dns.py          → SPF, DMARC, DKIM, DNSSEC, MX, CAA, MTA-STS, DANE
       tls.py          → Certificate, TLS versions, ciphers, key, signature
       headers.py      → HTTP headers, cookies, SRI, mixed content, CORS, exposed files
@@ -66,6 +67,8 @@ Subclass `BaseScanner` in `scanners/base.py`. Each finding is a dict with:
 - `details`: detailed explanation
 
 The orchestrator (`orchestrator.py`) calls each scanner and aggregates the results.
+
+A check that could not be performed logs a `logger.warning`, which is stored with the module. A normal negative answer (NXDOMAIN, no record, 404) logs nothing above debug. Group repeated probes with `log_failed_probes` (`base.py`).
 
 ### Headers scanner
 

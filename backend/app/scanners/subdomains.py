@@ -2,7 +2,14 @@ import logging
 
 import httpx
 
-from app.scanners.base import BaseScanner, ScanResult, FindingData
+from app.scanners.base import (
+    BaseScanner,
+    FindingData,
+    ScanResult,
+    describe_error,
+    is_unknown_host,
+    log_failed_probes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +68,19 @@ async def _fetch_subdomains(domain: str) -> set[str]:
                 params={"q": f"%.{domain}", "output": "json"},
                 headers={"Accept": "application/json"},
             )
-            data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("subdomains: crt.sh lookup failed for %s: %s", domain, exc)
+        logger.warning(
+            "subdomains: crt.sh lookup failed for %s: %s", domain, describe_error(exc)
+        )
+        return set()
+
+    try:
+        data = resp.json()
+    except ValueError:
+        logger.warning(
+            "subdomains: crt.sh lookup failed for %s: unreadable response (HTTP %s)",
+            domain, resp.status_code,
+        )
         return set()
 
     if not isinstance(data, list):
@@ -84,8 +101,10 @@ async def _fetch_subdomains(domain: str) -> set[str]:
 
 
 async def _check_takeover(subdomains: set[str], findings: list) -> None:
+    probed = list(subdomains)[:30]  # limit the number of requests
+    failures: dict[str, BaseException | str] = {}
     async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
-        for sub in list(subdomains)[:30]:  # limit the number of requests
+        for sub in probed:
             try:
                 resp = await client.get(f"https://{sub}")
                 if resp.status_code != 404:
@@ -104,4 +123,9 @@ async def _check_takeover(subdomains: set[str], findings: list) -> None:
                         remediation=f"Remove the CNAME for {sub} or claim the resource on the service.",
                     ))
             except httpx.HTTPError as exc:
-                logger.debug("subdomains: takeover probe failed for %s: %s", sub, exc)
+                if is_unknown_host(exc):
+                    # Expected: the certificate logs keep the names of deleted hosts.
+                    logger.debug("subdomains: %s has no address", sub)
+                    continue
+                failures[sub] = exc
+    log_failed_probes(logger, "subdomains: takeover check", failures, len(probed))

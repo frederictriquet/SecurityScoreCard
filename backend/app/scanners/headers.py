@@ -9,7 +9,13 @@ from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
-from app.scanners.base import BaseScanner, ScanResult, FindingData
+from app.scanners.base import (
+    BaseScanner,
+    FindingData,
+    ScanResult,
+    describe_error,
+    log_failed_probes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +399,10 @@ class HeadersScanner(BaseScanner):
                 response = await client.get(base_url)
                 headers = {k.lower(): v for k, v in response.headers.items()}
         except Exception as exc:
+            logger.warning(
+                "headers: no check could be performed, the request to %s failed: %s",
+                base_url, describe_error(exc),
+            )
             findings.append(FindingData(
                 severity="high",
                 title="Unable to retrieve HTTP headers",
@@ -427,7 +437,9 @@ class HeadersScanner(BaseScanner):
         except ValueError as exc:
             # Hostile/malformed markup (e.g. an unparseable URL hitting
             # urlparse) must not abort the header analysis.
-            logger.debug("headers: HTML parsing failed for %s: %s", base_url, exc)
+            logger.warning(
+                "headers: HTML analysis of %s incomplete, malformed markup: %s", base_url, exc
+            )
 
         for tag, url, host in parser.sri_issues:
             findings.append(FindingData(
@@ -638,6 +650,24 @@ def _technology_finding(technologies: list[dict]) -> FindingData:
     )
 
 
+def _log_failure(check: str, url: str, cause: Exception | str) -> None:
+    """Log a check whose only request got no usable answer."""
+    logger.warning(
+        "headers: %s check of %s could not be completed: %s",
+        check, url, cause if isinstance(cause, str) else describe_error(cause),
+    )
+
+
+def _unavailable(resp: httpx.Response) -> str | None:
+    """Why a response tells nothing about the requested path, None if it does.
+
+    Rate limiting and server errors hide whether the path exists, unlike a 403 or a 404.
+    """
+    if resp.status_code == 429 or resp.status_code >= 500:
+        return f"HTTP {resp.status_code}"
+    return None
+
+
 async def _check_cors(base_url: str, findings: list) -> None:
     """Tests whether the server reflects an arbitrary Origin or uses *."""
     try:
@@ -670,7 +700,7 @@ async def _check_cors(base_url: str, findings: list) -> None:
                         remediation="Validate the Origin against a whitelist before reflecting it.",
                     ))
     except httpx.HTTPError as exc:
-        logger.debug("headers: CORS check failed for %s: %s", base_url, exc)
+        _log_failure("CORS", base_url, exc)
 
 
 async def _check_exposed_files(base_url: str, findings: list) -> None:
@@ -683,12 +713,19 @@ async def _check_exposed_files(base_url: str, findings: list) -> None:
             baseline = await client.get(f"{base_url}/a-path-that-should-not-exist-82719")
             baseline_len = len(baseline.text)
         except httpx.HTTPError as exc:
-            logger.debug("headers: 404 baseline request failed for %s: %s", base_url, exc)
+            logger.warning(
+                "headers: custom error page of %s not identified, "
+                "it may be mistaken for an exposed file: %s",
+                base_url, describe_error(exc),
+            )
             baseline_len = -1
 
+        failures: dict[str, BaseException | str] = {}
         for path, signature, severity, title, desc, remed in EXPOSED_FILES:
             try:
                 resp = await client.get(f"{base_url}{path}")
+                if cause := _unavailable(resp):
+                    failures[path] = cause
                 if resp.status_code != 200:
                     continue
 
@@ -714,16 +751,20 @@ async def _check_exposed_files(base_url: str, findings: list) -> None:
                     remediation=remed,
                 ))
             except httpx.HTTPError as exc:
-                logger.debug("headers: exposed-file probe %s failed for %s: %s", path, base_url, exc)
-                continue
+                failures[path] = exc
+        log_failed_probes(
+            logger, f"headers: exposed files check of {base_url}", failures, len(EXPOSED_FILES)
+        )
 
         # security.txt
         try:
             resp = await client.get(f"{base_url}/.well-known/security.txt")
+            if cause := _unavailable(resp):
+                _log_failure("security.txt", base_url, cause)
             if resp.status_code == 200 and "contact:" in resp.text.lower():
                 security_txt_found = True
         except httpx.HTTPError as exc:
-            logger.debug("headers: security.txt probe failed for %s: %s", base_url, exc)
+            _log_failure("security.txt", base_url, exc)
 
     if not security_txt_found:
         findings.append(FindingData(
@@ -736,17 +777,23 @@ async def _check_exposed_files(base_url: str, findings: list) -> None:
 
 async def _check_cookies(base_url: str, findings: list, seen_issues: set[str]) -> None:
     """Probes several common paths and analyzes the Set-Cookie attributes."""
+    failures: dict[str, BaseException | str] = {}
     async with httpx.AsyncClient(**_CLIENT_DEFAULTS) as client:
         for path in COOKIE_PROBE_PATHS:
             try:
                 resp = await client.get(f"{base_url}{path}")
             except httpx.HTTPError as exc:
-                logger.debug("headers: cookie probe %s failed for %s: %s", path, base_url, exc)
+                failures[path] = exc
                 continue
+            if cause := _unavailable(resp):
+                failures[path] = cause
 
             for r in [*resp.history, resp]:
                 for raw in r.headers.get_list("set-cookie"):
                     _analyze_cookie(raw, path, seen_issues, findings)
+    log_failed_probes(
+        logger, f"headers: cookies check of {base_url}", failures, len(COOKIE_PROBE_PATHS)
+    )
 
 
 def _analyze_cookie(raw: str, path: str, seen: set, findings: list) -> None:
@@ -890,7 +937,7 @@ async def _check_http_methods(base_url: str, findings: list) -> None:
                     remediation="Disable unnecessary HTTP methods in the server configuration.",
                 ))
     except httpx.HTTPError as exc:
-        logger.debug("headers: HTTP methods check failed for %s: %s", base_url, exc)
+        _log_failure("HTTP methods", base_url, exc)
 
 
 async def _check_robots_sitemap(base_url: str, findings: list) -> None:
@@ -899,6 +946,8 @@ async def _check_robots_sitemap(base_url: str, findings: list) -> None:
         # robots.txt
         try:
             resp = await client.get(f"{base_url}/robots.txt")
+            if cause := _unavailable(resp):
+                _log_failure("robots.txt", base_url, cause)
             if resp.status_code == 200 and "disallow" in resp.text.lower():
                 sensitive = [
                     "admin", "api", "backup", "config", "dashboard", "debug",
@@ -921,11 +970,13 @@ async def _check_robots_sitemap(base_url: str, findings: list) -> None:
                         remediation="Check that these paths are not accessible without authentication.",
                     ))
         except httpx.HTTPError as exc:
-            logger.debug("headers: robots.txt check failed for %s: %s", base_url, exc)
+            _log_failure("robots.txt", base_url, exc)
 
         # sitemap.xml
         try:
             resp = await client.get(f"{base_url}/sitemap.xml")
+            if cause := _unavailable(resp):
+                _log_failure("sitemap.xml", base_url, cause)
             if resp.status_code == 200 and ("<?xml" in resp.text[:200] or "<urlset" in resp.text[:500]):
                 findings.append(FindingData(
                     severity="info",
@@ -934,16 +985,19 @@ async def _check_robots_sitemap(base_url: str, findings: list) -> None:
                     remediation="Check that the sitemap does not reference internal or protected pages.",
                 ))
         except httpx.HTTPError as exc:
-            logger.debug("headers: sitemap.xml check failed for %s: %s", base_url, exc)
+            _log_failure("sitemap.xml", base_url, exc)
 
 
 async def _check_cache_control(base_url: str, findings: list) -> None:
     """Checks Cache-Control on sensitive pages (login, account...)."""
     sensitive_paths = ["/login", "/signin", "/account", "/admin", "/dashboard"]
+    failures: dict[str, BaseException | str] = {}
     async with httpx.AsyncClient(**_CLIENT_DEFAULTS) as client:
         for path in sensitive_paths:
             try:
                 resp = await client.get(f"{base_url}{path}")
+                if cause := _unavailable(resp):
+                    failures[path] = cause
                 if resp.status_code != 200:
                     continue
                 cc = resp.headers.get("cache-control", "").lower()
@@ -956,8 +1010,10 @@ async def _check_cache_control(base_url: str, findings: list) -> None:
                     ))
                     return  # A single finding is enough
             except httpx.HTTPError as exc:
-                logger.debug("headers: cache-control probe %s failed for %s: %s", path, base_url, exc)
-                continue
+                failures[path] = exc
+    log_failed_probes(
+        logger, f"headers: Cache-Control check of {base_url}", failures, len(sensitive_paths)
+    )
 
 
 async def _check_error_pages(base_url: str, findings: list) -> None:
@@ -983,4 +1039,4 @@ async def _check_error_pages(base_url: str, findings: list) -> None:
                     ))
                     return
     except httpx.HTTPError as exc:
-        logger.debug("headers: error-page check failed for %s: %s", base_url, exc)
+        _log_failure("error page", base_url, exc)

@@ -67,6 +67,12 @@ class ScanModule(Base):
     findings: Mapped[list["Finding"]] = relationship(
         "Finding", back_populates="module", cascade="all, delete-orphan"
     )
+    logs: Mapped[list["ScanLog"]] = relationship(
+        "ScanLog",
+        back_populates="module",
+        cascade="all, delete-orphan",
+        order_by="ScanLog.created_at",
+    )
 
 
 class Finding(Base):
@@ -81,6 +87,23 @@ class Finding(Base):
     raw_data: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
 
     module: Mapped["ScanModule"] = relationship("ScanModule", back_populates="findings")
+
+
+class ScanLog(Base):
+    """Log emitted by a scanner while it was running a module."""
+
+    __tablename__ = "scan_logs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_uuid)
+    module_id: Mapped[str] = mapped_column(
+        String, ForeignKey("scan_modules.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    level: Mapped[str] = mapped_column(String, nullable=False)  # warning | error | critical
+    logger: Mapped[str] = mapped_column(String, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    module: Mapped["ScanModule"] = relationship("ScanModule", back_populates="logs")
 
 
 class ScanSchedule(Base):

@@ -13,7 +13,13 @@ import dns.asyncresolver
 import dns.rdtypes.ANY.MX
 import dns.rdtypes.ANY.NS
 
-from app.scanners.base import BaseScanner, ScanResult, FindingData
+from app.scanners.base import (
+    BaseScanner,
+    FindingData,
+    ScanResult,
+    describe_error,
+    log_failed_probes,
+)
 # Homograph analysis primitives shared with the validator (`schemas`).
 # Centralized in `app.homograph` to avoid any divergence of the confusable
 # character list between classification (here) and explanation (rejection).
@@ -33,6 +39,20 @@ _RELAY_PROBE_RECIPIENT = "relay-probe-recipient@example.com"
 # Overall limit for one host, in seconds: the timeout of the probe itself
 # applies to each SMTP exchange, not to the whole dialogue.
 _RELAY_PROBE_DEADLINE = 15.0
+
+# The name or the record does not exist: an answer, not a failed query.
+_NEGATIVE_ANSWERS = (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer)
+
+
+def _log_dns_failure(check: str, name: str, exc: dns.exception.DNSException) -> None:
+    """Log a query that gave a check no record, as a warning if it got no answer."""
+    if isinstance(exc, _NEGATIVE_ANSWERS):
+        logger.debug("dns: %s check: no record at %s", check, name)
+        return
+    logger.warning(
+        "dns: %s check could not be completed, the DNS query for %s failed: %s",
+        check, name, describe_error(exc),
+    )
 
 
 @dataclass
@@ -114,7 +134,7 @@ class DnsScanner(BaseScanner):
                         remediation="Replace +all with ~all or -all.",
                     ))
         except dns.exception.DNSException as exc:
-            logger.debug("dns: SPF TXT lookup failed for %s: %s", domain, exc)
+            _log_dns_failure("SPF", domain, exc)
             findings.append(FindingData(
                 severity="high",
                 title="SPF: unable to resolve",
@@ -149,23 +169,23 @@ class DnsScanner(BaseScanner):
                 remediation='Add: v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com',
             ))
         except dns.exception.DNSException as exc:
-            logger.debug("dns: DMARC lookup failed for %s: %s", domain, exc)
+            _log_dns_failure("DMARC", f"_dmarc.{domain}", exc)
 
     async def _check_dkim(self, domain: str, resolver: dns.asyncresolver.Resolver, findings: list) -> None:
         selectors = ["default", "google", "mail", "dkim", "k1", "selector1", "selector2"]
         found = False
+        failures: dict[str, BaseException | str] = {}
         for selector in selectors:
             try:
                 await resolver.resolve(f"{selector}._domainkey.{domain}", "TXT")
                 found = True
                 break
-            except dns.exception.DNSException as exc:
-                logger.debug(
-                    "dns: DKIM selector %s lookup failed for %s: %s",
-                    selector, domain, exc,
-                )
+            except _NEGATIVE_ANSWERS:
                 continue
+            except dns.exception.DNSException as exc:
+                failures[selector] = exc
         if not found:
+            log_failed_probes(logger, f"dns: DKIM check of {domain}", failures, len(selectors))
             findings.append(FindingData(
                 severity="medium",
                 title="DKIM not detected",
@@ -179,7 +199,7 @@ class DnsScanner(BaseScanner):
             answers = await resolver.resolve(domain, "DNSKEY")
             has_dnskey = bool(answers)
         except dns.exception.DNSException as exc:
-            logger.debug("dns: DNSKEY lookup failed for %s: %s", domain, exc)
+            _log_dns_failure("DNSSEC", domain, exc)
         if not has_dnskey:
             findings.append(FindingData(
                 severity="low",
@@ -192,7 +212,7 @@ class DnsScanner(BaseScanner):
         try:
             await resolver.resolve(domain, "MX")
         except dns.exception.DNSException as exc:
-            logger.debug("dns: MX lookup failed for %s: %s", domain, exc)
+            _log_dns_failure("MX", domain, exc)
             findings.append(FindingData(
                 severity="info",
                 title="No MX record",
@@ -225,24 +245,27 @@ class DnsScanner(BaseScanner):
                 for r in mx_answers
             ]
         except dns.exception.DNSException as exc:
-            logger.debug("dns: MX lookup for STARTTLS failed for %s: %s", domain, exc)
+            _log_dns_failure("STARTTLS", domain, exc)
             return  # No MX → not applicable, no STARTTLS to check
 
         mx_hosts = [h for h in mx_hosts if h]
         if not mx_hosts:
             return
 
-        loop = asyncio.get_event_loop()
         probed_hosts = mx_hosts[:3]
 
         async def _probe(mx_host: str) -> MxProbeResult | None:
             try:
                 return await asyncio.wait_for(
-                    loop.run_in_executor(None, _probe_starttls, mx_host),
+                    asyncio.to_thread(_probe_starttls, mx_host),
                     timeout=15,
                 )
             except (asyncio.TimeoutError, OSError) as exc:
-                logger.debug("dns: STARTTLS probe failed for %s: %s", mx_host, exc)
+                logger.warning(
+                    "dns: STARTTLS and TLS certificate of mail server %s not checked, "
+                    "no result from port 25: %s",
+                    mx_host, describe_error(exc),
+                )
                 return None  # timeout / network error → indeterminate
 
         # Probe the (up to 3) hosts concurrently. Outbound port 25 is almost
@@ -349,20 +372,22 @@ class DnsScanner(BaseScanner):
                 for r in mx_answers
             ]
         except dns.exception.DNSException as exc:
-            logger.debug("dns: MX lookup for open relay failed for %s: %s", domain, exc)
+            _log_dns_failure("open relay", domain, exc)
             return
 
         probed_hosts = [h for h in mx_hosts if h][:3]
-        loop = asyncio.get_running_loop()
 
         async def _probe(mx_host: str) -> bool | None:
             try:
                 return await asyncio.wait_for(
-                    loop.run_in_executor(None, _probe_open_relay, mx_host),
+                    asyncio.to_thread(_probe_open_relay, mx_host),
                     timeout=_RELAY_PROBE_DEADLINE,
                 )
             except (asyncio.TimeoutError, OSError) as exc:
-                logger.debug("dns: open relay probe aborted for %s: %r", mx_host, exc)
+                logger.warning(
+                    "dns: open relay probe aborted for %s, no result from port 25: %s",
+                    mx_host, describe_error(exc),
+                )
                 return None
 
         results = await asyncio.gather(*(_probe(h) for h in probed_hosts))
@@ -401,7 +426,7 @@ class DnsScanner(BaseScanner):
                 remediation='Add a CAA record: 0 issue "letsencrypt.org" (adapt to your CA).',
             ))
         except dns.exception.DNSException as exc:
-            logger.debug("dns: CAA lookup failed for %s: %s", domain, exc)
+            _log_dns_failure("CAA", domain, exc)
 
     async def _check_mta_sts(self, domain: str, resolver: dns.asyncresolver.Resolver, findings: list) -> None:
         try:
@@ -409,7 +434,8 @@ class DnsScanner(BaseScanner):
             records = [r.to_text() for r in answers if "v=STSv1" in r.to_text()]
             if not records:
                 raise dns.resolver.NoAnswer()
-        except dns.exception.DNSException:
+        except dns.exception.DNSException as exc:
+            _log_dns_failure("MTA-STS", f"_mta-sts.{domain}", exc)
             findings.append(FindingData(
                 severity="low",
                 title="MTA-STS not configured",
@@ -427,15 +453,20 @@ class DnsScanner(BaseScanner):
                 for r in mx_answers
             ]
         except dns.exception.DNSException as exc:
-            logger.debug("dns: MX lookup for DANE failed for %s: %s", domain, exc)
+            _log_dns_failure("DANE", domain, exc)
             return  # No MX, no DANE to check
 
-        for mx_host in mx_hosts[:3]:
+        probed_hosts = mx_hosts[:3]
+        failures: dict[str, BaseException | str] = {}
+        for mx_host in probed_hosts:
             try:
                 await resolver.resolve(f"_25._tcp.{mx_host}", "TLSA")
                 return  # TLSA found, OK
-            except dns.exception.DNSException:
+            except _NEGATIVE_ANSWERS:
                 continue
+            except dns.exception.DNSException as exc:
+                failures[mx_host] = exc
+        log_failed_probes(logger, f"dns: DANE check of {domain}", failures, len(probed_hosts))
 
         findings.append(FindingData(
             severity="low",
@@ -470,7 +501,7 @@ class DnsScanner(BaseScanner):
                     remediation="Reduce the includes or use SPF flattening.",
                 ))
         except dns.exception.DNSException as exc:
-            logger.debug("dns: SPF lookup-count check failed for %s: %s", domain, exc)
+            _log_dns_failure("SPF lookup count", domain, exc)
 
     # --- Phase 3: additional DNS checks ---
 
@@ -480,7 +511,8 @@ class DnsScanner(BaseScanner):
             records = [r.to_text() for r in answers if "v=TLSRPTv1" in r.to_text()]
             if not records:
                 raise dns.resolver.NoAnswer()
-        except dns.exception.DNSException:
+        except dns.exception.DNSException as exc:
+            _log_dns_failure("TLS-RPT", f"_smtp._tls.{domain}", exc)
             findings.append(FindingData(
                 severity="low",
                 title="TLS-RPT not configured",
@@ -494,7 +526,8 @@ class DnsScanner(BaseScanner):
             records = [r.to_text() for r in answers if "v=BIMI1" in r.to_text()]
             if not records:
                 raise dns.resolver.NoAnswer()
-        except dns.exception.DNSException:
+        except dns.exception.DNSException as exc:
+            _log_dns_failure("BIMI", f"default._bimi.{domain}", exc)
             findings.append(FindingData(
                 severity="info",
                 title="BIMI not configured",
@@ -506,16 +539,16 @@ class DnsScanner(BaseScanner):
         try:
             ns_answers = await resolver.resolve(domain, "NS")
         except dns.exception.DNSException as exc:
-            logger.debug("dns: NS lookup for AXFR failed for %s: %s", domain, exc)
+            _log_dns_failure("zone transfer (AXFR)", domain, exc)
             return
 
+        failures: dict[str, BaseException | str] = {}
         for ns in ns_answers:
             # Cast to the concrete NS record type to expose ``target``.
             ns_host = str(cast(dns.rdtypes.ANY.NS.NS, ns).target).rstrip(".")
             try:
-                loop = asyncio.get_event_loop()
                 result = await asyncio.wait_for(
-                    loop.run_in_executor(None, _try_axfr, ns_host, domain),
+                    asyncio.to_thread(_try_axfr, ns_host, domain),
                     timeout=10,
                 )
                 if result:
@@ -526,9 +559,11 @@ class DnsScanner(BaseScanner):
                         remediation="Restrict zone transfers (AXFR) to authorized secondary DNS servers.",
                     ))
                     return
-            except (asyncio.TimeoutError, OSError) as exc:
-                logger.debug("dns: AXFR probe failed for %s: %s", ns_host, exc)
-                continue
+            except (asyncio.TimeoutError, OSError, dns.exception.DNSException) as exc:
+                failures[ns_host] = exc
+        log_failed_probes(
+            logger, f"dns: zone transfer (AXFR) check of {domain}", failures, len(ns_answers)
+        )
 
     async def _check_wildcard(self, domain: str, resolver: dns.asyncresolver.Resolver, findings: list) -> None:
         random_sub = "".join(random.choices(string.ascii_lowercase, k=16))
@@ -540,8 +575,9 @@ class DnsScanner(BaseScanner):
                 description="A wildcard record (*.domain) is configured. All subdomains, even nonexistent ones, resolve to an address.",
                 remediation="Remove the wildcard DNS unless necessary. It can mask misconfigured subdomains.",
             ))
-        except dns.exception.DNSException:
-            pass  # random subdomain does not resolve = no wildcard, expected
+        except dns.exception.DNSException as exc:
+            # No record for a random subdomain means no wildcard, as expected.
+            _log_dns_failure("wildcard DNS", f"{random_sub}.{domain}", exc)
 
     async def _check_ns_redundancy(self, domain: str, resolver: dns.asyncresolver.Resolver, findings: list) -> None:
         try:
@@ -551,7 +587,7 @@ class DnsScanner(BaseScanner):
                 for r in ns_answers
             ]
         except dns.exception.DNSException as exc:
-            logger.debug("dns: NS lookup failed for %s: %s", domain, exc)
+            _log_dns_failure("name server redundancy", domain, exc)
             return
 
         if len(ns_hosts) < 2:
@@ -565,13 +601,18 @@ class DnsScanner(BaseScanner):
 
         # Check whether the NS are on distinct /24 networks
         ns_ips: list[str] = []
+        failures: dict[str, BaseException | str] = {}
         for ns in ns_hosts[:4]:
             try:
                 a = await resolver.resolve(ns, "A")
                 ns_ips.append(str(a[0]))
-            except dns.exception.DNSException as exc:
-                logger.debug("dns: NS A lookup failed for %s: %s", ns, exc)
+            except _NEGATIVE_ANSWERS:
                 continue
+            except dns.exception.DNSException as exc:
+                failures[ns] = exc
+        log_failed_probes(
+            logger, f"dns: name server network check of {domain}", failures, len(ns_hosts[:4])
+        )
 
         if len(ns_ips) >= 2:
             networks = {ip.rsplit(".", 1)[0] for ip in ns_ips}
@@ -619,7 +660,10 @@ class DnsScanner(BaseScanner):
             try:
                 unicode_label = label[4:].encode("ascii").decode("punycode")
             except UnicodeError as exc:
-                logger.debug("dns: invalid punycode label %s in %s: %s", label, domain, exc)
+                logger.warning(
+                    "dns: homograph check skipped for label %s of %s, invalid punycode: %s",
+                    label, domain, exc,
+                )
                 continue
             idn_labels.append((label, unicode_label))
 
@@ -674,7 +718,7 @@ class DnsScanner(BaseScanner):
 
 def _probe_starttls(mx_host: str, timeout: float = 7.0) -> MxProbeResult:
     """Probe a single MX host for STARTTLS support and certificate validity
-    (blocking, run in an executor).
+    (blocking, run in a thread).
 
     One SMTP connection feeds both checks: EHLO + capability sniffing for 9.1,
     then — only if STARTTLS is advertised — the TLS handshake on the same
@@ -695,7 +739,11 @@ def _probe_starttls(mx_host: str, timeout: float = 7.0) -> MxProbeResult:
         with smtplib.SMTP(mx_host, port=25, timeout=timeout) as smtp:
             code, _ = smtp.ehlo()
             if code < 200 or code >= 400:
-                return result  # EHLO refused → cannot conclude
+                # Cannot conclude
+                logger.warning(
+                    "dns: STARTTLS not checked, mail server %s refused EHLO (%s)", mx_host, code
+                )
+                return result
             if not smtp.has_extn("starttls"):
                 result = MxProbeResult(starttls=False)
                 return result
@@ -712,13 +760,23 @@ def _probe_starttls(mx_host: str, timeout: float = 7.0) -> MxProbeResult:
             except (OSError, smtplib.SMTPException) as exc:
                 # ssl.SSLError is an OSError subclass, so non-certificate
                 # handshake failures (timeout, reset...) land here too.
-                logger.debug("dns: STARTTLS handshake failed for %s: %s", mx_host, exc)
+                logger.warning(
+                    "dns: TLS certificate of mail server %s not checked, handshake failed: %s",
+                    mx_host, describe_error(exc),
+                )
             return result
     except (OSError, smtplib.SMTPException) as exc:
         # Network / SMTP error → indeterminate, never a hit. ``result`` keeps
         # whatever was established before the failure (e.g. a cert verdict if
         # only the connection teardown blew up).
-        logger.debug("dns: SMTP probe failed for %s: %s", mx_host, exc)
+        if result.starttls is None:
+            logger.warning(
+                "dns: STARTTLS and TLS certificate of mail server %s not checked, "
+                "SMTP connection on port 25 failed: %s",
+                mx_host, describe_error(exc),
+            )
+        else:
+            logger.debug("dns: SMTP session with %s ended badly: %s", mx_host, exc)
         return result
 
 
@@ -728,7 +786,7 @@ def _open_relay_check_enabled() -> bool:
 
 
 def _probe_open_relay(mx_host: str, port: int = 25, timeout: float = 7.0) -> bool | None:
-    """Probe a single MX host for open relaying (blocking, run in an executor).
+    """Probe a single MX host for open relaying (blocking, run in a thread).
 
     Asks the server to accept a recipient in a domain it does not host, then
     disconnects: the transaction stops before DATA, so no message is ever sent.
@@ -751,11 +809,16 @@ def _probe_open_relay(mx_host: str, port: int = 25, timeout: float = 7.0) -> boo
         with smtplib.SMTP(mx_host, port=port, timeout=timeout) as smtp:
             code, _ = smtp.ehlo()
             if code != 250:
-                logger.debug("dns: open relay probe: EHLO refused by %s (%s)", mx_host, code)
+                logger.warning(
+                    "dns: open relay probe inconclusive, EHLO refused by %s (%s)", mx_host, code
+                )
                 return None
             code, _ = smtp.mail(_RELAY_PROBE_SENDER)
             if code != 250:
-                logger.debug("dns: open relay probe: MAIL FROM refused by %s (%s)", mx_host, code)
+                logger.warning(
+                    "dns: open relay probe inconclusive, MAIL FROM refused by %s (%s)",
+                    mx_host, code,
+                )
                 return None
             code, _ = smtp.rcpt(_RELAY_PROBE_RECIPIENT)
             if code in (250, 251):
@@ -763,24 +826,36 @@ def _probe_open_relay(mx_host: str, port: int = 25, timeout: float = 7.0) -> boo
             elif 500 <= code < 600:
                 result = False
             else:
-                logger.debug(
-                    "dns: open relay probe: inconclusive RCPT TO reply from %s (%s)", mx_host, code
+                logger.warning(
+                    "dns: open relay probe inconclusive RCPT TO reply from %s (%s)",
+                    mx_host, code,
                 )
         return result
     except (OSError, smtplib.SMTPException) as exc:
         # ``result`` keeps the RCPT TO verdict if only the teardown failed.
-        logger.debug("dns: open relay probe failed for %s: %s", mx_host, exc)
+        if result is None:
+            logger.warning(
+                "dns: open relay probe of %s failed, SMTP session on port %d: %s",
+                mx_host, port, describe_error(exc),
+            )
+        else:
+            logger.debug("dns: SMTP session with %s ended badly: %s", mx_host, exc)
         return result
 
 
 def _try_axfr(ns_host: str, domain: str) -> bool:
-    """Attempt an AXFR zone transfer (blocking, to be run in an executor)."""
+    """Attempt an AXFR zone transfer (blocking, to be run in a thread).
+
+    False means that the server answered without giving the zone. A server that
+    gives no answer (timeout, connection refused) raises.
+    """
     import dns.exception
     import dns.query
+    import dns.xfr
     import dns.zone
     try:
         zone = dns.zone.from_xfr(dns.query.xfr(ns_host, domain, timeout=5))
         return len(zone.nodes) > 0
-    except (dns.exception.DNSException, OSError) as exc:
-        logger.debug("dns: AXFR transfer failed via %s for %s: %s", ns_host, domain, exc)
+    except (dns.xfr.TransferError, dns.exception.FormError) as exc:
+        logger.debug("dns: AXFR refused by %s for %s: %s", ns_host, domain, exc)
         return False
