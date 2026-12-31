@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -35,6 +36,18 @@ def score_to_grade(score: int) -> str:
         if score >= threshold:
             return grade
     return "F"
+
+
+def compute_global_score(parts: Iterable[tuple[int | None, float]]) -> int:
+    """Weighted average of (score, weight) pairs, one per module.
+
+    A module without a score could not be verified and is left out.
+    """
+    verified = [(score, weight) for score, weight in parts if score is not None]
+    total_weight = sum(weight for _, weight in verified)
+    if total_weight <= 0:
+        return 0
+    return round(sum(score * weight for score, weight in verified) / total_weight)
 
 
 async def run_single_scanner(scanner: BaseScanner, domain: str, scan_id: str) -> None:
@@ -117,10 +130,7 @@ async def run_scan(scan_id: str, domain: str) -> None:
         )
         modules = result.scalars().all()
 
-        total_weight = sum(m.weight for m in modules if m.score is not None)
-        global_score = round(
-            sum((m.score or 0) * m.weight for m in modules) / total_weight
-        ) if total_weight > 0 else 0
+        global_score = compute_global_score((m.score, m.weight) for m in modules)
 
         result = await session.execute(select(Scan).where(Scan.id == scan_id))
         scan = result.scalar_one()

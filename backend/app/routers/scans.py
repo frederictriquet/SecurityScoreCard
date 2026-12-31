@@ -5,7 +5,7 @@ from sqlalchemy.orm import selectinload
 
 from app.database import get_db
 from app.limiter import limiter
-from app.models import Scan, ScanModule, now_utc
+from app.models import Scan, ScanModule, ScanSchedule, now_utc
 from app.schemas import (
     ScanCreate,
     ScanOut,
@@ -22,18 +22,13 @@ SCAN_WITH_MODULES = (
 )
 
 
-@router.post("", response_model=ScanOut, status_code=201)
-@limiter.limit("5/minute")
-async def create_scan(
-    request: Request,
-    body: ScanCreate,
-    background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db),
-):
-    # Technically valid homograph domain (IDN spoofing): we do NOT launch the
-    # scan right away. Until the user has explicitly confirmed, we return a
-    # dedicated response explaining the danger, the visible form entered and the
-    # real Punycode form that would be scanned. No Scan is created.
+def require_homograph_confirmation(body: ScanCreate) -> None:
+    """Refuses (409) a homograph domain the user has not explicitly confirmed.
+
+    Technically valid homograph domain (IDN spoofing): the response explains the
+    danger, the visible form entered and the real Punycode form that would be
+    scanned.
+    """
     if body.homograph_explanation and not body.confirm:
         raise HTTPException(
             status_code=409,
@@ -44,6 +39,18 @@ async def create_scan(
                 "punycode": body.domain,
             },
         )
+
+
+@router.post("", response_model=ScanOut, status_code=201)
+@limiter.limit("5/minute")
+async def create_scan(
+    request: Request,
+    body: ScanCreate,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    # Before anything is written: an unconfirmed homograph creates no Scan.
+    require_homograph_confirmation(body)
 
     scan = Scan(domain=body.domain)
     db.add(scan)
@@ -83,21 +90,10 @@ async def scan_history(domain: str, db: AsyncSession = Depends(get_db)):
 
 def _finding_refs(scan: Scan) -> dict[tuple[str, str], FindingRef]:
     """Index a scan's findings by their stable identity ``(module, title)``."""
-    refs: dict[tuple[str, str], FindingRef] = {}
-    for module in scan.modules:
-        for finding in module.findings:
-            key = (module.name, finding.title)
-            # Keep the first occurrence: the (module, title) pair is the stable
-            # identity, duplicates collapse to a single reference.
-            refs.setdefault(
-                key,
-                FindingRef(
-                    module=module.name,
-                    severity=finding.severity,
-                    title=finding.title,
-                ),
-            )
-    return refs
+    return {
+        (module, title): FindingRef(module=module, severity=finding.severity, title=title)
+        for (module, title), finding in scan.findings_by_identity().items()
+    }
 
 
 @router.get("/{scan_id}/diff", response_model=ScanComparison)
@@ -233,6 +229,9 @@ async def rescan_in_place(
     scan.started_at = None
     scan.completed_at = None
     scan.created_at = now_utc()
+    # The results are now those of a user's scan, which the scheduler must
+    # neither purge nor take for an interrupted run of its own.
+    scan.scheduled = False
 
     await db.commit()
 
@@ -250,5 +249,12 @@ async def delete_scan(scan_id: str, db: AsyncSession = Depends(get_db)):
     scan = result.scalar_one_or_none()
     if scan is None:
         raise HTTPException(status_code=404, detail="Scan not found")
+    # SQLite does not enforce ON DELETE SET NULL unless foreign keys are enabled
+    # on the connection, so detach the schedule explicitly.
+    await db.execute(
+        update(ScanSchedule)
+        .where(ScanSchedule.last_scan_id == scan_id)
+        .values(last_scan_id=None)
+    )
     await db.delete(scan)
     await db.commit()

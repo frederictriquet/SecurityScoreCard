@@ -21,9 +21,12 @@ import respx
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+import app.database as _db
+from app import scheduler
+from app.alerts import ScoreDrop, find_alert
 from app.main import app
 from app.limiter import limiter
-from app.models import Scan, ScanModule, Finding
+from app.models import Scan, ScanModule, Finding, now_utc
 from app.scanners.dns import _probe_open_relay
 from tests.conftest import fake_smtp_server
 
@@ -909,3 +912,64 @@ class TestLeaksIntegration:
         assert leaks["findings"][0]["title"].startswith("3 known breach")
         assert "Adobe, Dropbox, LinkedIn." in leaks["findings"][0]["description"]
         assert ".private" not in resp.text
+
+
+class TestUnreachableDomainAlert:
+    """Scheduled scans of a domain that goes down, through the real scanners."""
+
+    async def _scan(self, client, headers: dict | None, resolver, cert) -> dict:
+        """One scheduled scan; ``headers`` is None when the domain is down."""
+        rep_patches = _reputation_patches()
+        page = (
+            httpx.Response(200, headers=headers, text="<html></html>")
+            if headers is not None
+            else httpx.ConnectError("Name or service not known")
+        )
+        with (
+            patch("app.scanners.dns.dns.asyncresolver.Resolver", return_value=resolver),
+            patch("app.scanners.tls._fetch_cert_sync", side_effect=cert),
+            patch("app.scanners.testssl_runner.is_available", return_value=False),
+            patch(
+                "app.scanners.reputation._resolve_ips",
+                return_value=["93.184.216.34"] if headers is not None else [],
+            ),
+            rep_patches["spamhaus"],
+            rep_patches["env_key"],
+            patch(
+                "app.scanners.subdomains._fetch_subdomains",
+                new_callable=AsyncMock,
+                return_value=set(),
+            ),
+            patch("app.scanners.ports.is_available", return_value=False),
+            patch("app.scanners.ports._check_whois", new_callable=AsyncMock),
+            respx.mock,
+        ):
+            respx.route(host="integration-test.com").mock(side_effect=[page] * 100)
+            await scheduler.run_due_schedules()
+        [schedule] = (await client.get("/api/schedules")).json()
+        assert schedule["last_run_error"] is None
+        return (await client.get(f"/api/scans/{schedule['last_scan_id']}")).json()
+
+    async def test_going_down_is_an_ordinary_drop(self, client, monkeypatch):
+        monkeypatch.setenv("HIBP_API_KEY", "")
+        resp = await client.post(
+            "/api/schedules",
+            json={"domain": "integration-test.com", "frequency": "daily"},
+        )
+        assert resp.status_code == 201
+        up = await self._scan(client, {}, _dns_mock(), lambda _: _ssl_mock_context())
+
+        later = now_utc() + timedelta(days=1)
+        monkeypatch.setattr(scheduler, "now_utc", lambda: later)
+        dead_resolver = AsyncMock(spec=dns.asyncresolver.Resolver)
+        dead_resolver.resolve = AsyncMock(side_effect=dns.resolver.NXDOMAIN())
+        down = await self._scan(
+            client, None, dead_resolver, socket.gaierror("Name or service not known")
+        )
+
+        assert down["id"] != up["id"]
+        assert {m["status"] for m in down["modules"]} == {"completed"}
+        async with _db.AsyncSessionLocal() as session:
+            alert = await find_alert(session, down["id"])
+        assert isinstance(alert, ScoreDrop)
+        assert (alert.previous_score, alert.score) == (up["score"], down["score"])

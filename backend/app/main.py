@@ -1,18 +1,26 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
+from app import scheduler
 from app.database import init_db
 from app.limiter import limiter
-from app.routers import scans
+from app.routers import scans, schedules
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    yield
+    scheduler_task = asyncio.create_task(scheduler.run_forever())
+    try:
+        yield
+    finally:
+        scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await scheduler_task
 
 
 app = FastAPI(title="SecurityScoreCard API", lifespan=lifespan)
@@ -34,6 +42,7 @@ app.add_middleware(
 )
 
 app.include_router(scans.router)
+app.include_router(schedules.router)
 
 
 @app.get("/health")

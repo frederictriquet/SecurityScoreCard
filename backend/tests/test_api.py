@@ -930,14 +930,16 @@ class TestConcurrency:
         """Concurrent creations on different domains do not interfere."""
 
         async def create(domain):
-            with patch("app.routers.scans.run_scan", new_callable=AsyncMock):
-                return await client.post("/api/scans", json={"domain": domain})
+            return await client.post("/api/scans", json={"domain": domain})
 
-        results = await asyncio.gather(
-            create("alpha.com"),
-            create("beta.com"),
-            create("gamma.com"),
-        )
+        # Patched once, around all the requests: overlapping patches of the same
+        # target would leave the mock in place for the later tests.
+        with patch("app.routers.scans.run_scan", new_callable=AsyncMock):
+            results = await asyncio.gather(
+                create("alpha.com"),
+                create("beta.com"),
+                create("gamma.com"),
+            )
 
         assert all(r.status_code == 201 for r in results)
         domains = {r.json()["domain"] for r in results}

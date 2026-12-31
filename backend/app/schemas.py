@@ -1,9 +1,11 @@
 from dataclasses import dataclass
-from datetime import datetime
-from pydantic import BaseModel, model_validator
+from datetime import datetime, timezone
+from typing import Annotated, Literal
+from pydantic import AfterValidator, BaseModel, computed_field, model_validator
 import re
 from urllib.parse import urlsplit
 
+from app import scheduler, webhook
 from app.homograph import build_homograph_explanation
 
 
@@ -213,3 +215,56 @@ class ScanComparison(BaseModel):
     grade_change: str | None = None  # e.g. "C->B" when the grade changed
     new_findings: list[FindingRef] = []
     resolved_findings: list[FindingRef] = []
+
+
+ScheduleFrequency = Literal["daily", "weekly"]
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Restores the UTC offset, which SQLite drops when storing a datetime."""
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
+
+
+class ScheduleCreate(ScanCreate):
+    """Same domain validation and homograph confirmation as a one-off scan."""
+
+    frequency: ScheduleFrequency
+
+
+class ScheduleUpdate(BaseModel):
+    frequency: ScheduleFrequency
+
+    # The domain identifies the schedule: reject an attempt to change it rather
+    # than silently ignoring it.
+    model_config = {"extra": "forbid"}
+
+
+class ScheduleOut(BaseModel):
+    id: str
+    domain: str
+    frequency: ScheduleFrequency
+    next_run_at: UtcDatetime
+    last_run_at: UtcDatetime | None
+    last_scan_id: str | None
+    last_run_error: str | None
+    last_alert_status: Literal["sent", "failed", "not_configured"] | None
+    last_alert_at: UtcDatetime | None
+    last_alert_error: str | None
+    created_at: UtcDatetime
+
+    model_config = {"from_attributes": True}
+
+    @computed_field
+    @property
+    def scheduler_error(self) -> str | None:
+        """Why no schedule is being run at the moment, whichever its domain."""
+        return scheduler.loop_error
+
+    @computed_field
+    @property
+    def webhook_configured(self) -> bool:
+        """Whether alerts can be sent at all, whichever the domain."""
+        return webhook.is_configured()

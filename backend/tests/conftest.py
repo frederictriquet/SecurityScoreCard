@@ -1,10 +1,12 @@
 """Shared fixtures for the SecurityScoreCard test suite."""
 
+import json
 import os
 import socketserver
 import tempfile
 import threading
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Create a temporary SQLite file for the tests.
 # In-memory SQLite + StaticPool does not support concurrent sessions
@@ -12,6 +14,9 @@ from contextlib import contextmanager
 _test_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _test_db.close()
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_test_db.name}"
+
+# A test run must never post to the webhook of the developer's own environment.
+os.environ.pop("ALERT_WEBHOOK_URL", None)
 
 import pytest
 from unittest.mock import AsyncMock
@@ -159,6 +164,47 @@ def fake_smtp_server(**replies: str | None):
         thread.start()
         try:
             yield server.server_address[1], received
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+# ---------------------------------------------------------------------------
+# Local alert webhook
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def fake_webhook(status: int | None = 200):
+    """Run a local webhook and yield ``(base URL, received JSON bodies)``.
+
+    Its answers quote the requested path, as some servers do. A ``status`` of
+    None means closing the connection without answering.
+    """
+    received: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.headers["Content-Type"] == "application/json"
+            length = int(self.headers["Content-Length"])
+            received.append(json.loads(self.rfile.read(length)))
+            if status is None:
+                return
+            body = f"Answer to POST {self.path}".encode()
+            self.send_response(status)
+            self.send_header("Location", f"{self.path}/moved")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}", received
         finally:
             server.shutdown()
             thread.join()
