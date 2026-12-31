@@ -100,6 +100,11 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           fetch-depth: 0
 
+      # Image tags have no "v" prefix.
+      - name: Get image version
+        id: image
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
@@ -109,13 +114,21 @@ jobs:
             ## Docker images
 
             ```bash
-            docker pull ghcr.io/${{ env.OWNER }}/securityscorecard-backend:${{ github.ref_name }}
-            docker pull ghcr.io/${{ env.OWNER }}/securityscorecard-frontend:${{ github.ref_name }}
+            docker pull ghcr.io/${{ env.OWNER }}/securityscorecard-backend:${{ steps.image.outputs.version }}
+            docker pull ghcr.io/${{ env.OWNER }}/securityscorecard-frontend:${{ steps.image.outputs.version }}
             ```
 
             ## Quick deployment
 
+            Set the images in `.env`:
+
             ```bash
-            # Set the GHCR images in docker-compose.yml, then:
+            BACKEND_IMAGE=ghcr.io/${{ env.OWNER }}/securityscorecard-backend:${{ steps.image.outputs.version }}
+            FRONTEND_IMAGE=ghcr.io/${{ env.OWNER }}/securityscorecard-frontend:${{ steps.image.outputs.version }}
+            ```
+
+            Then pull and start them:
+
+            ```bash
             docker compose pull && docker compose up -d
             ```
