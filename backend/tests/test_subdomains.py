@@ -499,7 +499,7 @@ class TestPlainHttp:
 class TestPinnedConnection:
     async def test_endless_body_is_not_read(self, fake_dns, monkeypatch):
         """Through a real connection: an audio stream or a slow download has no end."""
-        monkeypatch.setattr("app.scanners.subdomains._is_public", lambda address: True)
+        monkeypatch.setattr("app.scanners.subdomains.is_public_address", lambda address: True)
         fake_dns({"radio.example.com": ["127.0.0.1"]})
 
         async def serve(reader, writer):
@@ -524,7 +524,7 @@ class TestPinnedConnection:
 
     async def test_closed_port_is_recognized(self, fake_dns, monkeypatch):
         """Through the real HTTP stack, which wraps the system error."""
-        monkeypatch.setattr("app.scanners.subdomains._is_public", lambda address: True)
+        monkeypatch.setattr("app.scanners.subdomains.is_public_address", lambda address: True)
         fake_dns({"www.example.com": ["127.0.0.1"]})
         with socket.socket() as sock:  # bound but not listening
             sock.bind(("127.0.0.1", 0))
@@ -544,7 +544,7 @@ class TestPinnedConnection:
         hosts = ["a.example.com", "b.example.com"]
         cert, key = _certificate(tmp_path, hosts)
         monkeypatch.setenv("SSL_CERT_FILE", cert)
-        monkeypatch.setattr("app.scanners.subdomains._is_public", lambda address: True)
+        monkeypatch.setattr("app.scanners.subdomains.is_public_address", lambda address: True)
         fake_dns({host: ["127.0.0.1"] for host in [*hosts, "c.example.com"]})
         requests = []
 

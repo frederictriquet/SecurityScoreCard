@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import socket
 from abc import ABC, abstractmethod
@@ -82,6 +83,18 @@ def is_unknown_host(exc: BaseException | None) -> bool:
 def is_connection_refused(exc: BaseException | None) -> bool:
     """Whether a network error means that the port is closed."""
     return any(isinstance(cause, ConnectionRefusedError) for cause in _causes(exc))
+
+
+def is_public_address(address: str) -> bool:
+    """Whether an IP address can be reached from the Internet."""
+    ip = ipaddress.ip_address(address)
+    if ip.version == 6:
+        if ip.is_site_local:  # fec0::/10, deprecated and not covered by is_global
+            return False
+        ip = ip.ipv4_mapped or ip
+    # is_global already excludes private, loopback, link-local, unspecified and shared
+    # (100.64.0.0/10) addresses, but not every multicast or reserved range.
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
 
 
 def log_failed_probes(

@@ -1,5 +1,4 @@
 import asyncio
-import ipaddress
 import json
 import logging
 import socket
@@ -12,6 +11,7 @@ from app.scanners.base import (
     ScanResult,
     describe_error,
     is_connection_refused,
+    is_public_address,
     is_unknown_host,
     log_failed_probes,
 )
@@ -122,17 +122,6 @@ async def _fetch_subdomains(domain: str) -> set[str]:
 # a redirect. Every request to a subdomain must go through _get_public.
 
 
-def _is_public(address: str) -> bool:
-    ip = ipaddress.ip_address(address)
-    if ip.version == 6:
-        if ip.is_site_local:  # fec0::/10, deprecated and not covered by is_global
-            return False
-        ip = ip.ipv4_mapped or ip
-    # is_global already excludes private, loopback, link-local, unspecified and shared
-    # (100.64.0.0/10) addresses, but not every multicast or reserved range.
-    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
-
-
 async def _resolve_public(host: str) -> list[str]:
     """Return the addresses of a host, none if at least one of them is not public.
 
@@ -141,7 +130,7 @@ async def _resolve_public(host: str) -> list[str]:
     lookup = asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
     infos = await asyncio.wait_for(lookup, PROBE_TIMEOUT)
     addresses = list(dict.fromkeys(info[4][0] for info in infos))
-    internal = [address for address in addresses if not _is_public(address)]
+    internal = [address for address in addresses if not is_public_address(address)]
     if internal:
         logger.debug("subdomains: %s not contacted, internal address %s", host, internal[0])
         return []
