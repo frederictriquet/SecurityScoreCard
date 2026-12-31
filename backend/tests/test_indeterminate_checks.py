@@ -380,6 +380,7 @@ class TestReputation:
         """A domain with one address, absent from every blocklist."""
         monkeypatch.delenv("ABUSEIPDB_API_KEY", raising=False)
         monkeypatch.delenv("PHISHTANK_API_KEY", raising=False)
+        monkeypatch.setenv("URLHAUS_AUTH_KEY", "key")
         monkeypatch.setattr(
             reputation.socket, "getaddrinfo", lambda *a: [(None, None, None, "", ("192.0.2.1", 0))] * 3
         )
@@ -387,6 +388,8 @@ class TestReputation:
         with respx.mock(assert_all_called=False) as self.router:
             self.phishtank = self.router.post(reputation.PHISHTANK_URL)
             self.phishtank.respond(json={"results": {"in_database": False}})
+            self.urlhaus = self.router.post(reputation.URLHAUS_URL)
+            self.urlhaus.respond(json={"query_status": "no_results"})
             yield
 
     @staticmethod
@@ -412,6 +415,26 @@ class TestReputation:
         assert await _run(monkeypatch, ReputationScanner()) == (100, [], [
             f"reputation: PhishTank check failed for http://example.com/: {cause}"
         ])
+
+    async def test_urlhaus_unavailable(self, monkeypatch):
+        self.urlhaus.respond(503)
+
+        assert await _run(monkeypatch, ReputationScanner()) == (
+            100,
+            ["URLhaus: check not performed for example.com"],
+            ["reputation: URLhaus check incomplete: 1 of 1 probes failed (example.com), "
+             "last error: HTTP 503"],
+        )
+
+    async def test_urlhaus_without_key(self, monkeypatch):
+        monkeypatch.delenv("URLHAUS_AUTH_KEY")
+
+        assert await _run(monkeypatch, ReputationScanner()) == (
+            100,
+            ["URLhaus: check not performed (no Auth-Key)"],
+            ["reputation: URLhaus check of example.com not performed, "
+             "URLHAUS_AUTH_KEY is not set"],
+        )
 
     async def test_spamhaus_unavailable(self, monkeypatch):
         self._spamhaus(monkeypatch, TEMPORARY_FAILURE)

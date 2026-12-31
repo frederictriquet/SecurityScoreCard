@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import socket
+from collections import Counter
 from typing import cast
 
 import httpx
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 ABUSEIPDB_URL = "https://api.abuseipdb.com/api/v2/check"
 SPAMHAUS_ZEN = "zen.spamhaus.org"
 PHISHTANK_URL = "https://checkurl.phishtank.com/checkurl/"
+
+# https://urlhaus-api.abuse.ch/#hostinfo
+URLHAUS_URL = "https://urlhaus-api.abuse.ch/v1/host/"
 
 # https://developers.google.com/safe-browsing/reference/rest/v5/urls/search
 SAFE_BROWSING_URL = "https://safebrowsing.googleapis.com/v5/urls:search"
@@ -100,11 +104,12 @@ class ReputationScanner(BaseScanner):
     async def scan(self, domain: str) -> ScanResult:
         findings: list[FindingData] = []
 
-        # SURBL/URIBL, PhishTank and Safe Browsing are domain-based and
-        # independent of the resolved IP, so run them up front regardless of
-        # whether the domain resolves to an IP.
+        # SURBL/URIBL, PhishTank, URLhaus and Safe Browsing are domain-based
+        # and independent of the resolved IP, so run them up front regardless
+        # of whether the domain resolves to an IP.
         await _check_surbl_uribl(domain, findings)
         await _check_phishtank(domain, findings)
+        await _check_urlhaus(domain, findings)
         await _check_safe_browsing(domain, findings)
 
         ips = _resolve_ips(domain)
@@ -505,6 +510,142 @@ async def _check_phishtank(domain: str, findings: list[FindingData]) -> None:
             "https://phishtank.org."
         ),
     ))
+
+
+def _parse_urlhaus(payload: object) -> tuple[Counter[str], str | None]:
+    """URLs recorded for a host, counted by status, and the URLhaus page of the host.
+
+    Both are empty when URLhaus does not know the host. Raises ValueError on any
+    other answer than the documented ones.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("expected a JSON object")
+    query_status = payload.get("query_status")
+    if query_status == "no_results":
+        return Counter(), None
+    if query_status != "ok":
+        raise ValueError(f"unexpected query_status {query_status!r}")
+    urls = payload.get("urls")
+    if not isinstance(urls, list) or not urls:
+        raise ValueError("expected a list of URLs")
+    statuses: Counter[str] = Counter()
+    for url in urls:
+        status = url.get("url_status") if isinstance(url, dict) else None
+        if not isinstance(status, str):
+            raise ValueError("expected a status for each URL")
+        statuses[status] += 1
+    reference = payload.get("urlhaus_reference")
+    return statuses, reference if isinstance(reference, str) else None
+
+
+async def _check_urlhaus(domain: str, findings: list[FindingData]) -> None:
+    """Check the host and its registrable domain against URLhaus [SPEC-7.6].
+
+    URLhaus keeps the history of the malware URLs: only one that is still online
+    lowers the score. Requires URLHAUS_AUTH_KEY: without it, no request is sent.
+    A host that could not be checked is logged and reported as information.
+    """
+    # Stripped because httpx quotes an illegal header value (stray newline)
+    # in its error message, which would expose the key.
+    auth_key = os.getenv("URLHAUS_AUTH_KEY", "").strip()
+    if not auth_key:
+        logger.warning(
+            "reputation: URLhaus check of %s not performed, URLHAUS_AUTH_KEY is not set", domain
+        )
+        findings.append(FindingData(
+            severity="info",
+            title="URLhaus: check not performed (no Auth-Key)",
+            description=(
+                f"The presence of {domain} in URLhaus, the abuse.ch database of malware "
+                "distribution URLs, was not checked, because its API requires an Auth-Key. "
+                "The score is not affected."
+            ),
+            remediation=(
+                "Create a free Auth-Key at https://auth.abuse.ch/ and set the "
+                "URLHAUS_AUTH_KEY environment variable."
+            ),
+        ))
+        return
+
+    hosts = list(dict.fromkeys([domain, _registrable_domain(domain)]))
+    listed: dict[str, tuple[Counter[str], str | None]] = {}
+    failures: dict[str, BaseException | str] = {}
+    async with httpx.AsyncClient(timeout=10, headers={"Auth-Key": auth_key}) as client:
+        for host in hosts:
+            try:
+                resp = await client.post(URLHAUS_URL, data={"host": host})
+            except (httpx.HTTPError, ValueError) as exc:
+                # Only the exception type is reported: its message may quote headers.
+                failures[host] = type(exc).__name__
+                continue
+            if resp.status_code != 200:
+                # Rejected key, exceeded limit, server error...
+                failures[host] = f"HTTP {resp.status_code}"
+                continue
+            try:
+                statuses, reference = _parse_urlhaus(resp.json())
+            except ValueError as exc:
+                failures[host] = f"unreadable response, {describe_error(exc)}"
+                continue
+            if statuses:
+                listed[host] = (statuses, reference)
+    log_failed_probes(logger, "reputation: URLhaus check", failures, len(hosts))
+
+    if listed:
+        findings.append(_urlhaus_finding(listed))
+    if failures:
+        causes = "; ".join(f"{host} ({cause})" for host, cause in failures.items())
+        findings.append(FindingData(
+            severity="info",
+            title=f"URLhaus: check not performed for {', '.join(failures)}",
+            description=(
+                "URLhaus, the abuse.ch database of malware distribution URLs, gave no usable "
+                f"answer for: {causes}. The score is not affected."
+            ),
+            remediation=(
+                "Run the scan again later. If the problem persists, check the value of "
+                "URLHAUS_AUTH_KEY."
+            ),
+        ))
+
+
+def _urlhaus_finding(listed: dict[str, tuple[Counter[str], str | None]]) -> FindingData:
+    details = []
+    for host, (statuses, reference) in listed.items():
+        counts = ", ".join(f"{count} {status}" for status, count in sorted(statuses.items()))
+        details.append(f"{host}: {counts}" + (f" ({reference})" if reference else ""))
+    recorded = (
+        "URLhaus, the abuse.ch database of malware distribution URLs, returned these URLs by "
+        f"status. {'; '.join(details)}."
+    )
+    raw_data = json.dumps({
+        host: {"url_status": dict(statuses), "urlhaus_reference": reference}
+        for host, (statuses, reference) in listed.items()
+    })
+    if any(statuses["online"] for statuses, _ in listed.values()):
+        return FindingData(
+            severity="high",
+            title="Domain listed on URLhaus as distributing malware",
+            description=f"{recorded} An online URL was still serving malware when last checked.",
+            remediation=(
+                "Remove the malicious files listed on the URLhaus page of the host, and look for "
+                "the compromise that allowed them to be published. URLhaus then marks the URLs "
+                "as offline."
+            ),
+            raw_data=raw_data,
+        )
+    return FindingData(
+        severity="info",
+        title="Domain listed on URLhaus for past malware distribution",
+        description=(
+            f"{recorded} None of them is known to be online, so the score is not affected."
+        ),
+        remediation=(
+            "Check that the malicious files were removed and that the compromise that allowed "
+            "them to be published was fixed."
+        ),
+        raw_data=raw_data,
+    )
 
 
 def _parse_safe_browsing(payload: object) -> dict[str, list[str]]:

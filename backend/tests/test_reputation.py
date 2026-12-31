@@ -7,6 +7,7 @@ import pytest
 import respx
 from unittest.mock import patch, AsyncMock, MagicMock
 import socket
+from urllib.parse import parse_qs
 
 import httpx
 import dns.exception
@@ -26,6 +27,7 @@ from app.scanners.reputation import (
     ABUSEIPDB_URL,
     PHISHTANK_URL,
     SAFE_BROWSING_URL,
+    URLHAUS_URL,
 )
 from app.scanners.base import FindingData
 from tests.conftest import FakeDnsAnswer, FakeTxtRecord
@@ -68,6 +70,13 @@ def dns_zone(monkeypatch, queries):
 
     monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", resolve)
     return zone
+
+
+@pytest.fixture(autouse=True)
+def urlhaus():
+    """No URLhaus check, whether a key is set or not. Its own tests override this fixture."""
+    with patch("app.scanners.reputation._check_urlhaus", new_callable=AsyncMock):
+        yield
 
 
 # ===================================================================
@@ -1067,3 +1076,198 @@ class TestSafeBrowsing:
 
         assert (result.score, result.findings) == (100, [])
         assert "unknown threat types for example.com, ignored: NEW_THREAT" in caplog.text
+
+
+# ===================================================================
+# URLhaus (check 7.6) — end-to-end through ReputationScanner.scan,
+# HTTP mocked with respx
+# ===================================================================
+
+
+URLHAUS_KEY = "s3cr3t-urlhaus-key"
+
+
+def _urlhaus_listing(host, *statuses):
+    return httpx.Response(200, json={
+        "query_status": "ok",
+        "urlhaus_reference": f"https://urlhaus.abuse.ch/host/{host}/",
+        "host": host,
+        "url_count": str(len(statuses)),
+        "urls": [
+            {"url": f"http://{host}/{i}.exe", "url_status": status, "threat": "malware_download"}
+            for i, status in enumerate(statuses)
+        ],
+    })
+
+
+class TestUrlhaus:
+    @pytest.fixture
+    def answers(self) -> dict[str, httpx.Response | Exception]:
+        """Answer of URLhaus for each host. Any other host is unknown to it."""
+        return {}
+
+    @pytest.fixture(autouse=True)
+    def urlhaus(self, monkeypatch, answers):
+        """A keyed scan of a domain that every other check finds clean.
+
+        Yields the URLhaus route.
+        """
+        monkeypatch.setenv("URLHAUS_AUTH_KEY", URLHAUS_KEY)
+        monkeypatch.delenv("ABUSEIPDB_API_KEY", raising=False)
+        monkeypatch.delenv("PHISHTANK_API_KEY", raising=False)
+        unknown = socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+        def answer(request):
+            [host] = parse_qs(request.content.decode())["host"]
+            result = answers.get(host, httpx.Response(200, json={"query_status": "no_results"}))
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with (
+            respx.mock(assert_all_called=False) as router,
+            patch("app.scanners.reputation._resolve_ips", return_value=["192.0.2.1"]),
+            patch("app.scanners.reputation.socket.gethostbyname", side_effect=unknown),
+        ):
+            router.post(PHISHTANK_URL).mock(return_value=_phishtank_response(False))
+            yield router.post(URLHAUS_URL).mock(side_effect=answer)
+
+    async def test_online_url_yields_a_high_finding(self, scanner, answers, caplog):
+        answers["example.com"] = _urlhaus_listing("example.com", "offline", "online", "offline")
+
+        result = await scanner.scan("example.com")
+
+        [finding] = result.findings
+        assert (result.score, finding.severity) == (80, "high")
+        assert "example.com: 2 offline, 1 online" in finding.description
+        assert "https://urlhaus.abuse.ch/host/example.com/" in finding.description
+        assert json.loads(finding.raw_data or "") == {"example.com": {
+            "url_status": {"offline": 2, "online": 1},
+            "urlhaus_reference": "https://urlhaus.abuse.ch/host/example.com/",
+        }}
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize("statuses", [("offline",), ("offline", "unknown"), ("unknown",)])
+    async def test_no_online_url_yields_an_info_finding(self, scanner, answers, statuses):
+        answers["example.com"] = _urlhaus_listing("example.com", *statuses)
+
+        result = await scanner.scan("example.com")
+
+        [finding] = result.findings
+        assert (result.score, finding.severity) == (100, "info")
+        assert "past malware distribution" in finding.title
+
+    async def test_unlisted_host_yields_no_finding(self, scanner, urlhaus, caplog):
+        result = await scanner.scan("shop.example.com")
+
+        assert urlhaus.call_count == 2
+        assert (result.score, result.findings) == (100, [])
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize("domain, hosts", [
+        ("example.com", ["example.com"]),
+        ("a.b.example.co.uk", ["a.b.example.co.uk", "example.co.uk"]),
+    ])
+    async def test_host_and_registrable_domain_are_queried(self, scanner, urlhaus, domain, hosts):
+        await scanner.scan(domain)
+
+        requests = [call.request for call in urlhaus.calls]
+        assert [parse_qs(r.content.decode()) for r in requests] == [{"host": [h]} for h in hosts]
+        assert {r.headers["Auth-Key"] for r in requests} == {URLHAUS_KEY}
+
+    @pytest.mark.parametrize("online", ["shop.example.com", "example.com"])
+    async def test_listings_of_both_hosts_are_grouped(self, scanner, answers, online):
+        for host in ("shop.example.com", "example.com"):
+            answers[host] = _urlhaus_listing(host, "online" if host == online else "offline")
+
+        result = await scanner.scan("shop.example.com")
+
+        [finding] = result.findings
+        assert (result.score, finding.severity) == (80, "high")
+        assert set(json.loads(finding.raw_data or "")) == {"shop.example.com", "example.com"}
+
+    @pytest.mark.parametrize("key", [None, "", " \n"])
+    async def test_without_key_nothing_is_sent(self, scanner, urlhaus, monkeypatch, caplog, key):
+        if key is None:
+            monkeypatch.delenv("URLHAUS_AUTH_KEY")
+        else:
+            monkeypatch.setenv("URLHAUS_AUTH_KEY", key)
+
+        result = await scanner.scan("example.com")
+
+        assert not urlhaus.called
+        [finding] = result.findings
+        assert (result.score, finding.severity) == (100, "info")
+        assert "not performed" in finding.title
+        assert "URLHAUS_AUTH_KEY" in (finding.remediation or "")
+        [record] = caplog.records
+        assert record.levelno == logging.WARNING
+        assert "URLHAUS_AUTH_KEY is not set" in record.getMessage()
+
+    @pytest.mark.parametrize("answer, cause", [
+        (httpx.ConnectError("All connection attempts failed"), "ConnectError"),
+        (httpx.ReadTimeout(""), "ReadTimeout"),
+        # What httpx raises for a key that cannot be sent: the message quotes it
+        (httpx.LocalProtocolError(f"Illegal header value b'{URLHAUS_KEY}'"), "LocalProtocolError"),
+        (httpx.Response(302, headers={"Location": "https://abuse.ch/"}), "HTTP 302"),
+        (httpx.Response(403, json={"query_status": "no_results"}), "HTTP 403"),
+        (httpx.Response(429), "HTTP 429"),
+        (httpx.Response(503), "HTTP 503"),
+        (httpx.Response(200, text="<html>maintenance</html>"), "unreadable"),
+        (httpx.Response(200, content=b"\xff\xfe\xff"), "unreadable"),
+        (httpx.Response(200, json=["ok"]), "unreadable"),
+        (httpx.Response(200, json={}), "unexpected query_status None"),
+        (httpx.Response(200, json={"query_status": "invalid_host"}),
+         "unexpected query_status 'invalid_host'"),
+        (httpx.Response(200, json={"query_status": "ok"}), "unreadable"),
+        (httpx.Response(200, json={"query_status": "ok", "urls": []}), "unreadable"),
+        (httpx.Response(200, json={"query_status": "ok", "urls": ["http://example.com/"]}),
+         "unreadable"),
+        (httpx.Response(200, json={"query_status": "ok", "urls": [{"url_status": None}]}),
+         "unreadable"),
+    ])
+    async def test_failure_is_reported_without_the_key_and_keeps_the_score(
+        self, scanner, answers, caplog, answer, cause
+    ):
+        answers["example.com"] = answer
+
+        with caplog.at_level(logging.DEBUG):  # every logger, httpx included
+            result = await scanner.scan("example.com")
+
+        [finding] = result.findings
+        assert (result.score, finding.severity) == (100, "info")
+        assert "not performed for example.com" in finding.title
+        assert cause in finding.description
+        [record] = [r for r in caplog.records if "URLhaus" in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert "example.com" in record.getMessage()
+        assert cause in record.getMessage()
+        assert URLHAUS_KEY not in caplog.text + repr(finding)
+
+    @pytest.mark.parametrize("listed, failed", [
+        ("shop.example.com", "example.com"),
+        ("example.com", "shop.example.com"),
+    ])
+    async def test_failure_on_one_host_keeps_the_listing_of_the_other(
+        self, scanner, answers, caplog, listed, failed
+    ):
+        answers[listed] = _urlhaus_listing(listed, "online")
+        answers[failed] = httpx.ReadTimeout("")
+
+        result = await scanner.scan("shop.example.com")
+
+        listing, failure = result.findings
+        assert result.score == 80
+        assert (listing.severity, failure.severity) == ("high", "info")
+        assert list(json.loads(listing.raw_data or "")) == [listed]
+        assert failure.title == f"URLhaus: check not performed for {failed}"
+        assert f"1 of 2 probes failed ({failed}), last error: ReadTimeout" in caplog.text
+
+    async def test_runs_when_the_domain_has_no_address(self, scanner, answers):
+        answers["example.com"] = _urlhaus_listing("example.com", "online")
+
+        with patch("app.scanners.reputation._resolve_ips", return_value=[]):
+            result = await scanner.scan("example.com")
+
+        assert result.score == 80
+        assert [f.severity for f in result.findings] == ["high", "info"]

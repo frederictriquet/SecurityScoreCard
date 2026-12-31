@@ -19,8 +19,9 @@ os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_test_db.name}"
 # A test run must never post to the webhook of the developer's own environment.
 os.environ.pop("ALERT_WEBHOOK_URL", None)
 
-# Nor send requests to Google with the developer's own key.
+# Nor send requests to Google or URLhaus with the developer's own keys.
 os.environ.pop("GOOGLE_SAFE_BROWSING_API_KEY", None)
+os.environ.pop("URLHAUS_AUTH_KEY", None)
 
 import pytest
 from unittest.mock import AsyncMock

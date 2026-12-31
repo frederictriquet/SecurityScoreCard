@@ -129,7 +129,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 | 7.3 | HIBP (Have I Been Pwned) — domain breaches | low to critical | [x] | API v3 `breachedDomain`; requires `HIBP_API_KEY` (paid subscription) and a domain verified in the HIBP account; severity based on the number of distinct breaches; no key, refused or failed request → info finding, module excluded from the score |
 | 7.4 | Google Safe Browsing | high | [x] | API v5 `urls.search`; requires `GOOGLE_SAFE_BROWSING_API_KEY` (free), check skipped without it. Non-commercial use only (Web Risk is the commercial API). Google publishes no quota figure: the default one is shown in the Google Cloud console and can be raised on request. The host and its registrable domain are sent to Google, which may share them. Refused or failed request → logged, never penalized |
 | 7.5 | PhishTank | medium | [x] | PhishTank checkurl API; optional `PHISHTANK_API_KEY` (works keyless, lower rate limit); unavailable/not-listed → indeterminate, never penalized |
-| 7.6 | URLhaus (abuse.ch) | high | [ ] | Free API — malware URLs |
+| 7.6 | URLhaus (abuse.ch) | high / info | [x] | URLhaus `v1/host` API; requires `URLHAUS_AUTH_KEY` (free for non-commercial use). The host and its registrable domain are checked. At least one malware URL online → high; only offline or unknown URLs → info; not listed → no finding; no key, refused or failed request → info finding, logged, never penalized |
 | 7.7 | VirusTotal | medium | [ ] | Free API (4 req/min) — domain hash |
 | 7.8 | SURBL / URIBL lists | medium | [x] | DNS-based, free |
 
@@ -244,7 +244,7 @@ Checks achievable using only Python + `dnspython` + `httpx` + `ssl`:
 
 - [x] 7.4 Google Safe Browsing (non-commercial use only, default quota shown in the Google Cloud console)
 - [x] 7.5 PhishTank
-- [ ] 7.6 URLhaus
+- [x] 7.6 URLhaus (requires a free Auth-Key)
 
 ---
 

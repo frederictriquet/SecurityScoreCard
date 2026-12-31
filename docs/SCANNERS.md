@@ -81,6 +81,17 @@ Steps:
 
 **Fallback**: if no API key, Spamhaus DNS-based check (free, no API).
 
+**URLhaus** (check 7.6): the scanned host and its registrable domain are sent to the [URLhaus API](https://urlhaus-api.abuse.ch/) of abuse.ch (`URLHAUS_AUTH_KEY` required, free for non-commercial use).
+
+| Answer | Result |
+|--------|--------|
+| At least one malware URL `online` | High finding |
+| Recorded URLs, none `online` | Info finding |
+| `no_results` for every host | Nothing |
+| No key (no request is sent), network error, timeout, status other than 200, unreadable body, unexpected `query_status` | Info finding and a warning, score unchanged |
+
+A failure on one host does not hide the listing of the other.
+
 **Network operator and country** (check 10.5): each public IP gives one info finding, built from the TXT records of [Team Cymru](https://www.team-cymru.com/ip-asn-mapping) (free, no key):
 
 1. `<reversed IPv4>.origin.asn.cymru.com` or `<reversed IPv6 nibbles>.origin6.asn.cymru.com` gives the numbers of the networks (ASN) that announce the address and the country of its block. If several blocks contain the address, only the smallest one counts.

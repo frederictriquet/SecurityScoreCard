@@ -447,6 +447,7 @@ class TestReputationEdgeCases:
             patch.dict("os.environ", {"ABUSEIPDB_API_KEY": ""}, clear=False),
             patch("app.scanners.reputation._check_surbl_uribl", new_callable=AsyncMock),
             patch("app.scanners.reputation._check_phishtank", new_callable=AsyncMock),
+            patch("app.scanners.reputation._check_urlhaus", new_callable=AsyncMock),
         ):
             result = await scanner.scan("ipv6only.example.com")
 
@@ -466,6 +467,7 @@ class TestReputationEdgeCases:
                   side_effect=socket.gaierror("NXDOMAIN")),
             patch("app.scanners.reputation._check_surbl_uribl", new_callable=AsyncMock),
             patch("app.scanners.reputation._check_phishtank", new_callable=AsyncMock),
+            patch("app.scanners.reputation._check_urlhaus", new_callable=AsyncMock),
         ):
             result = await scanner.scan("mixed.example.com")
 

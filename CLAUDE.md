@@ -22,7 +22,7 @@ backend/          → FastAPI + SQLAlchemy async + aiosqlite (Python 3.12)
       dns.py          → SPF, DMARC, DKIM, DNSSEC, MX, CAA, MTA-STS, DANE
       tls.py          → Certificate, TLS versions, ciphers, key, signature
       headers.py      → HTTP headers, cookies, SRI, mixed content, CORS, exposed files
-      reputation.py   → AbuseIPDB / Spamhaus, SURBL / URIBL, PhishTank, Google Safe Browsing, IP country and operator (Team Cymru)
+      reputation.py   → AbuseIPDB / Spamhaus, SURBL / URIBL, PhishTank, URLhaus, Google Safe Browsing, IP country and operator (Team Cymru)
       subdomains.py   → crt.sh, takeover detection, subdomains served over plain HTTP
       leaks.py        → HaveIBeenPwned
 frontend/         → SvelteKit 3 / Svelte 5 (static build via adapter-static) + nginx
@@ -80,6 +80,7 @@ A check that could not be performed logs a `logger.warning`, which is stored wit
 |----------|-------------|----------|
 | `ABUSEIPDB_API_KEY` | AbuseIPDB API key | No (Spamhaus fallback) |
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No (keyless requests work) |
+| `URLHAUS_AUTH_KEY` | abuse.ch Auth-Key for URLhaus, free for non-commercial use | No (without it, the check is not performed and an info finding says so) |
 | `GOOGLE_SAFE_BROWSING_API_KEY` | Google Safe Browsing API key, for non-commercial use only | No (without it, the check is skipped) |
 | `HIBP_API_KEY` | Have I Been Pwned API key; the scanned domain must be verified in the HIBP account | No (without it, the Leaks module is excluded from the score) |
 | `OPEN_RELAY_CHECK` | Enables the SMTP open relay test (`1`, `true` or `yes`), which actively solicits the target's mail servers | No (disabled by default) |

@@ -244,6 +244,7 @@ class TestContent:
         monkeypatch.setenv("ABUSEIPDB_API_KEY", "s3cr3t-key\n")
         monkeypatch.setattr("app.scanners.reputation._check_surbl_uribl", AsyncMock())
         monkeypatch.setattr("app.scanners.reputation._check_phishtank", AsyncMock())
+        monkeypatch.setattr("app.scanners.reputation._check_urlhaus", AsyncMock())
         monkeypatch.setattr("app.scanners.reputation._resolve_ips", lambda domain: ["192.0.2.1"])
         with fake_webhook() as (url, _):
             monkeypatch.setattr("app.scanners.reputation.ABUSEIPDB_URL", url)
