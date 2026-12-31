@@ -8,7 +8,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 
 | Module | Checks | Tools |
 |--------|--------|-------|
-| **DNS Health** | SPF (including the 10-lookup limit), DMARC, DKIM, DNSSEC, MX, STARTTLS and certificate on the MX, CAA, MTA-STS, DANE, TLS-RPT, BIMI, AXFR, wildcard, NS redundancy, homograph domains | `dnspython` |
+| **DNS Health** | SPF (including the 10-lookup limit), DMARC, DKIM, DNSSEC, MX, STARTTLS and certificate on the MX, open relay (opt-in), CAA, MTA-STS, DANE, TLS-RPT, BIMI, AXFR, wildcard, NS redundancy, homograph domains | `dnspython` |
 | **TLS / SSL** | Certificate validity, chain, TLS versions, ciphers, key size, signature algo, OCSP, CT, vulnerabilities (Heartbleed, POODLE, ROBOT, CRIME…), wildcard cert, SAN coverage | `ssl` stdlib, `cryptography`, `testssl.sh` |
 | **HTTP Headers** | HSTS, CSP, X-Frame-Options, X-Content-Type, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, Cache-Control, X-XSS-Protection | `httpx` |
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |
@@ -56,7 +56,8 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 
 ## Before You Scan
 
-- **Authorization**: `nmap`, `testssl.sh` and the zone transfer attempt (AXFR) contact the target directly. Only scan domains you are authorized to test.
+- **Authorization**: `nmap`, `testssl.sh`, the zone transfer attempt (AXFR) and, when enabled, the open relay test contact the target directly. Only scan domains you are authorized to test.
+- **Open relay test**: disabled by default, enabled for every scan with `OPEN_RELAY_CHECK=true`. It asks up to 3 mail servers (MX) of the domain to accept a recipient at `example.com`, an external domain, and disconnects before the `DATA` command: no message is sent. The mail server can log the attempt as abuse and block the IP address of the scanner.
 - **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
 - **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
 
@@ -65,7 +66,9 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 - **Leaks (HIBP)**: breaches are checked only if `HIBP_API_KEY` is set and the scanned domain is verified in the [HIBP dashboard](https://haveibeenpwned.com/Dashboard#Domains) of the account that owns the key. Otherwise, or if HIBP cannot be reached, the module reports an info finding and is excluded from the score.
 - **Leaks (HIBP), oversized domains**: when a domain exceeds the HIBP subscription, the API may return only part of its breaches without saying so, and the module score can be too high.
 - **Leaks (HIBP), sensitive breaches**: HIBP includes breaches it flags as sensitive in domain searches. Their names can appear in the findings, which anyone with access to the application can read.
-- **MX checks**: STARTTLS and the MX certificate need outbound port 25. If it is blocked, the result is indeterminate and does not affect the score.
+- **MX checks**: STARTTLS and the MX certificate need outbound port 25. If it is blocked, the result is indeterminate and does not affect the score. The same applies to the open relay test: a blocked port gives no finding, so it looks the same as a server that refuses to relay.
+- **Open relay, possible false positives**: the test stops before `DATA`, so a finding means that the server accepted the external recipient, not that it would deliver the message. A server can still reject the message after `DATA`. A server that trusts the network of the scanner can also accept the recipient without being open to everyone.
+- **Open relay, possible false negatives**: sender and recipient are both at `example.com`, whose DNS declares that it neither sends mail (SPF `-all`) nor receives it (null MX). A server that checks these records can refuse the test and still relay to other domains.
 - **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
 - **Subdomain takeover**: at most 30 subdomains are probed per scan.
 
@@ -158,6 +161,7 @@ npm run dev   # http://localhost:5173
 | `ABUSEIPDB_API_KEY` | AbuseIPDB API key (free tier) | No — falls back to Spamhaus DNS |
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No — works without a key |
 | `HIBP_API_KEY` | [Have I Been Pwned API key](https://haveibeenpwned.com/Dashboard#ApiKey) (paid subscription). Each scanned domain must also be verified in the HIBP account | No — without it, the Leaks module is excluded from the score |
+| `OPEN_RELAY_CHECK` | Enables the [open relay test](#before-you-scan) of the mail servers: `1`, `true` or `yes`. Any other value leaves it disabled. Apply a change with `./dev.sh up`: `restart` does not reload `.env` | No — disabled by default |
 
 ## Architecture
 
