@@ -160,7 +160,11 @@
           </div>
         {/if}
       </div>
-      {#if scan.completed_at}
+      {#if scan.status === 'failed'}
+        <p class="interrupted" role="status">
+          ⚠ This scan was interrupted before it finished, so it has no score and its results are incomplete. Use Rescan to run it again.
+        </p>
+      {:else if scan.completed_at}
         {@const dur = formatDuration(scan.started_at, scan.completed_at)}
         {#if dur}
           <p class="meta">Scan completed in {dur}</p>
@@ -283,6 +287,12 @@
     color: #64748b;
     font-size: 0.85rem;
     margin: 6px 0 0;
+  }
+  .interrupted {
+    color: #fca5a5;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    margin: 10px 0 0;
   }
 
   .progress-wrap {
