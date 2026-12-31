@@ -14,10 +14,14 @@ SecurityScoreCard/
 │   ├── app/
 │   │   ├── main.py                  # FastAPI app + CORS + router mounting
 │   │   ├── database.py              # Engine async SQLAlchemy + session
-│   │   ├── models.py                # SQLAlchemy models (Scan, ScanModule, Finding)
+│   │   ├── models.py                # SQLAlchemy models (Scan, ScanModule, Finding, ScanSchedule)
 │   │   ├── schemas.py               # Pydantic schemas (request/response)
+│   │   ├── scheduler.py             # Background loop that runs the scheduled scans
+│   │   ├── alerts.py                # Decides whether a scheduled scan deserves an alert
+│   │   ├── webhook.py               # Sends the alerts to a Slack-compatible webhook
 │   │   ├── routers/
-│   │   │   └── scans.py             # /api/scans endpoints
+│   │   │   ├── scans.py             # /api/scans endpoints
+│   │   │   └── schedules.py         # /api/schedules endpoints
 │   │   └── scanners/
 │   │       ├── base.py              # BaseScanner + ScanResult dataclass
 │   │       ├── orchestrator.py      # Runs the scanners in parallel
@@ -34,15 +38,18 @@ SecurityScoreCard/
 │   ├── src/
 │   │   ├── routes/
 │   │   │   ├── +page.svelte              # Home
-│   │   │   └── scan/
-│   │   │       └── [id]/
-│   │   │           └── +page.svelte      # Result dashboard
+│   │   │   ├── scan/
+│   │   │   │   └── [id]/
+│   │   │   │       └── +page.svelte      # Result dashboard
+│   │   │   └── schedules/
+│   │   │       └── +page.svelte          # Scheduled scans
 │   │   └── lib/
 │   │       ├── api.js                    # Fetch helpers
 │   │       └── components/
 │   │           ├── ScoreGauge.svelte
 │   │           ├── ModuleCard.svelte
 │   │           ├── FindingRow.svelte
+│   │           ├── HomographWarning.svelte
 │   │           └── ScanStatus.svelte
 │   ├── package.json
 │   ├── vite.config.js            # Vite + SvelteKit config (adapter-static)

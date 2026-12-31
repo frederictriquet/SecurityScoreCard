@@ -258,6 +258,6 @@ Beyond raw checks: added value in presentation, tracking, and exploitation of re
 | 13.2 | Export / PDF report | [x] | `frontend/src/lib/exportPdf.js` (jspdf-autotable), used in `routes/scan/[id]/+page.svelte` |
 | 13.3 | Actionable remediation | [x] | `remediation` field present in `models.py`/`schemas.py` and populated in all scanners |
 | 13.4 | Public API / batch scan | [ ] | Endpoint to scan multiple domains (CI, domain fleet) |
-| 13.5 | Scheduled scan + alerting | [ ] | Periodic re-scan of a domain + notification if the score drops |
+| 13.5 | Scheduled scan + alerting | [x] | Daily or weekly re-scan of a domain, managed on `routes/schedules` or through `/api/schedules`, run by `scheduler.py`. A Slack-compatible webhook (`ALERT_WEBHOOK_URL`) is notified when the grade drops, when at least 5 points are lost, or when a module failed |
 | 13.6 | Configurable score weighting | [ ] | Scoring profiles (e-commerce, email-focused…) adjusting the weight of categories in the orchestrator |
 | 13.7 | Surface scan logs in the web UI | [ ] | Scanner `logging` records (fail-open/indeterminate paths: "PhishTank unreachable", "port 25 blocked"…, scanner crashes) are currently lost in the container stdout. Capture them per scan/module (e.g. per-scan logging handler persisted to a `scan_logs` table or a `logs` field on `ScanModule`), expose via the API, display in the scan page as a collapsible "diagnostics" panel — so the user can tell an unavailable check from a passing one |

@@ -54,12 +54,33 @@ A module that could not verify anything has no score (shown as `—`) and is exc
 
 Submitting a domain again adds a scan to its history. The scan page shows the score change since the previous scan and the findings that appeared or were resolved. From that page, a scan can be re-run either as a new history entry or in place, which overwrites its results. Reports can be exported as PDF.
 
+### Scheduled scans and alerts
+
+The **Scheduled scans** page (`/schedules`, linked from the home page) scans a domain again every day or every week. The first scan starts within a minute, unless others are waiting: scheduled scans run one at a time. Schedules are stored in the database, so a run missed while the application was stopped takes place at the next startup.
+
+Each scheduled scan is compared with the previous scheduled scan of the domain in which no module failed. Manual scans are not used for the comparison. Until such a scheduled scan exists, no alert is sent, even for an incomplete scan. After that, an alert is sent when:
+
+- the grade is lower, or the score lost at least 5 points. Only the modules verified in both scans are compared, so the scores in the alert can differ from the displayed ones;
+- the scan is incomplete because a module failed. The scores are then not compared.
+
+Scheduled scans are deleted after 90 days, except those still needed for the next comparison and the last one of each schedule. Scans launched by hand are kept.
+
+To receive the alerts:
+
+1. Create an [incoming webhook](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/) in Slack, or in any service that accepts a JSON body with a `text` field and answers with a 2xx status.
+2. Set its URL in `.env`: `ALERT_WEBHOOK_URL=https://hooks.slack.com/services/...`. All domains share this URL.
+3. Run `./dev.sh up`: `restart` does not reload `.env`.
+
+The page shows a warning when no webhook is configured, and the reason when the last alert of a domain could not be sent. A failed alert is not sent again.
+
+The same operations are available through the API: see [`/api/schedules`](docs/DATA_MODEL.md#post-apischedules).
+
 ## Before You Scan
 
 - **Authorization**: `nmap`, `testssl.sh`, the zone transfer attempt (AXFR) and, when enabled, the open relay test contact the target directly. Only scan domains you are authorized to test.
 - **Open relay test**: disabled by default, enabled for every scan with `OPEN_RELAY_CHECK=true`. It asks up to 3 mail servers (MX) of the domain to accept a recipient at `example.com`, an external domain, and disconnects before the `DATA` command: no message is sent. The mail server can log the attempt as abuse and block the IP address of the scanner.
 - **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
-- **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
+- **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan, and the creation of schedules has its own quota of 5 per minute. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
 
 ### Known limitations
 
@@ -71,6 +92,7 @@ Submitting a domain again adds a scan to its history. The scan page shows the sc
 - **Open relay, possible false negatives**: sender and recipient are both at `example.com`, whose DNS declares that it neither sends mail (SPF `-all`) nor receives it (null MX). A server that checks these records can refuse the test and still relay to other domains.
 - **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
 - **Subdomain takeover**: at most 30 subdomains are probed per scan.
+- **Scheduled scans, server down**: a server that no longer responds while its DNS still answers does not always lower the score, so it may not trigger an alert. Do not rely on the alerts to monitor availability.
 
 ## Stack
 
@@ -162,6 +184,7 @@ npm run dev   # http://localhost:5173
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No — works without a key |
 | `HIBP_API_KEY` | [Have I Been Pwned API key](https://haveibeenpwned.com/Dashboard#ApiKey) (paid subscription). Each scanned domain must also be verified in the HIBP account | No — without it, the Leaks module is excluded from the score |
 | `OPEN_RELAY_CHECK` | Enables the [open relay test](#before-you-scan) of the mail servers: `1`, `true` or `yes`. Any other value leaves it disabled. Apply a change with `./dev.sh up`: `restart` does not reload `.env` | No — disabled by default |
+| `ALERT_WEBHOOK_URL` | Slack-compatible incoming webhook that receives an alert when the score of a scheduled domain drops or when its scan is incomplete: see [Scheduled scans and alerts](#scheduled-scans-and-alerts). Keep it secret: whoever knows the URL can post to the channel. Apply a change with `./dev.sh up` | No — without it, alerts are not sent |
 
 ## Architecture
 
@@ -173,6 +196,9 @@ backend/
     schemas.py         Pydantic schemas
     database.py        Async SQLite config
     limiter.py         Rate limiting (slowapi)
+    scheduler.py       Runs the scheduled scans
+    alerts.py          Decides whether a scheduled scan deserves an alert
+    webhook.py         Sends the alerts to a Slack-compatible webhook
     routers/           API routes
     scanners/
       base.py          Abstract BaseScanner

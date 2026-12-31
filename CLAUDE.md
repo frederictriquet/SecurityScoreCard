@@ -79,6 +79,7 @@ The orchestrator (`orchestrator.py`) calls each scanner and aggregates the resul
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No (keyless requests work) |
 | `HIBP_API_KEY` | Have I Been Pwned API key; the scanned domain must be verified in the HIBP account | No (without it, the Leaks module is excluded from the score) |
 | `OPEN_RELAY_CHECK` | Enables the SMTP open relay test (`1`, `true` or `yes`), which actively solicits the target's mail servers | No (disabled by default) |
+| `ALERT_WEBHOOK_URL` | Slack-compatible incoming webhook that receives the alerts of the scheduled scans. It is a secret: never log it nor return it from the API, exception messages included | No (without it, alerts are not sent) |
 
 ## Roadmap
 

@@ -56,6 +56,10 @@
 | `/api/scans` | GET | List recent scans |
 | `/api/scans/{id}` | GET | Scan details + modules |
 | `/api/scans/{id}` | DELETE | Delete a scan |
+| `/api/schedules` | GET | List the scheduled scans |
+| `/api/schedules` | POST | Schedule a domain (body: `{domain, frequency}`), one schedule per domain |
+| `/api/schedules/{id}` | PATCH | Change the frequency (body: `{frequency}`) |
+| `/api/schedules/{id}` | DELETE | Delete a schedule (its scans stay in the history until the 90-day purge) |
 
 ### Scan Orchestrator (`scanners/orchestrator.py`)
 
@@ -63,6 +67,33 @@
 - Each scanner is independent and writes its results to the DB
 - A failing scanner does not prevent the others from running
 - Computes the global score at the end
+
+### Scheduler (`scheduler.py`)
+
+A single asyncio task, started and stopped by the FastAPI lifespan. Every minute it runs the schedules whose `next_run_at` has passed, one domain at a time.
+
+- `next_run_at` moves forward only once the scan is over, to the start of the run plus the interval. A restart loses no deadline, and several missed deadlines yield a single run.
+- A scheduled scan still `pending` or `running` when a pass begins was interrupted: it becomes `failed`, and its domain, still due, is scanned again.
+- A run that fails is logged and stored in `last_run_error`; the next runs still take place. A failure of the loop itself is logged and exposed as `scheduler_error` on every schedule until a pass succeeds.
+- Scheduled scans older than 90 days are deleted, except the last one of each schedule and the one the next run will be compared with. Scans launched or re-run by a user are kept.
+- The backend must run as a single process: each process would start its own loop and scan every domain again.
+
+### Alert decision (`alerts.py`)
+
+After each scheduled scan, `find_alert` compares it with its reference: the previous scheduled scan of the domain that completed without a failed module. Manual scans are never a reference. Without a reference, there is no alert.
+
+- **Score drop**: the grade is lower, or at least 5 points are lost. Both scores are recomputed over the modules that have a score in both scans, with the weights of the latest one, so they can differ from the displayed scores.
+- **Incomplete scan**: a module failed. This notice replaces the score drop, and the scan is not used as a reference.
+- An unreachable domain follows the same rules. A server that is down while its DNS still answers does not always lower the score, and then triggers no alert: the headers module scores 80 when it gets no response, more than for a site that lacks several headers.
+
+### Alert delivery (`webhook.py`)
+
+The alert is posted to the Slack-compatible webhook set in `ALERT_WEBHOOK_URL`, as a JSON body with a single `text` field.
+
+- A score drop lists both scores and grades, then the findings absent from the reference, most severe first and 10 at most. Like the scores, they cover only the modules verified in both scans. An incomplete scan lists the failed modules.
+- The outcome is stored on the schedule: `last_alert_status`, `last_alert_at` and `last_alert_error`. Any answer other than a 2xx is a failure, redirects included. A failed alert is not sent again.
+- Every schedule returned by the API carries `webhook_configured`, so that a missing webhook is visible before the first alert.
+- The URL is a secret. Errors are reported by HTTP status or exception type only, because exception messages and the answers of some servers quote the URL. The `httpx` and `httpcore` loggers are held at `WARNING`, because `httpx` logs the URL of every request at `INFO`.
 
 ### Scanners (`scanners/`)
 
@@ -89,7 +120,7 @@ class BaseScanner(ABC):
 
 ### Database Layer (`models.py`, `database.py`)
 
-SQLAlchemy async with aiosqlite.
+SQLAlchemy async with aiosqlite. At startup, `init_db` creates the missing tables, then adds the missing columns to the existing ones: `create_all` never alters a table, so a new column on an existing table needs its own `ALTER TABLE` there.
 
 ## Frontend components
 
@@ -99,6 +130,7 @@ SQLAlchemy async with aiosqlite.
 |-------|-----------|-------------|
 | `/` | `+page.svelte` | Domain input + scan history |
 | `/scan/[id]` | `+page.svelte` | Result dashboard with score + per-module details |
+| `/schedules` | `+page.svelte` | Create, edit and delete the scheduled scans; shows their last and next run, and the alerts that could not be sent. Reloads every 10 s |
 
 ### Reusable components
 
@@ -108,3 +140,4 @@ SQLAlchemy async with aiosqlite.
 | `ModuleCard.svelte` | Module card (name, score, findings) |
 | `FindingRow.svelte` | Finding detail row (severity, description) |
 | `ScanStatus.svelte` | Status badge (pending/running/completed/failed) |
+| `HomographWarning.svelte` | Confirmation asked before scanning or scheduling a homograph domain |

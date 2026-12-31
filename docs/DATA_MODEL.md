@@ -14,6 +14,7 @@
 │ started_at  DATETIME            │
 │ completed_at DATETIME           │
 │ created_at  DATETIME            │
+│ scheduled   BOOLEAN             │
 └────────────────┬────────────────┘
                  │ 1:N
                  ▼
@@ -42,7 +43,25 @@
 │ remediation TEXT                │
 │ raw_data    TEXT (JSON)         │
 └─────────────────────────────────┘
+
+┌─────────────────────────────────┐
+│        scan_schedules           │
+├─────────────────────────────────┤
+│ id          TEXT (UUID) PK      │
+│ domain      TEXT NOT NULL UNIQUE│
+│ frequency   TEXT (enum)         │
+│ next_run_at DATETIME            │
+│ last_run_at DATETIME            │
+│ last_scan_id TEXT FK → scans.id │
+│ last_run_error TEXT             │
+│ last_alert_status TEXT (enum)   │
+│ last_alert_at DATETIME          │
+│ last_alert_error TEXT           │
+│ created_at  DATETIME            │
+└─────────────────────────────────┘
 ```
+
+`scans.scheduled` is true for a scan launched by the scheduler, which is deleted after 90 days unless it is the last one of its schedule or the reference of the next alert decision. Re-running it in place sets it to false.
 
 ## Enums
 
@@ -50,6 +69,8 @@
 scan.status     : pending | running | completed | failed
 scan_module.name: dns | tls | headers | reputation | subdomains | leaks
 finding.severity: critical | high | medium | low | info
+scan_schedule.frequency        : daily | weekly
+scan_schedule.last_alert_status: sent | failed | not_configured (null until a scan deserves an alert)
 ```
 
 ## Score calculation
@@ -116,3 +137,44 @@ Response: { "id": "uuid", "domain": "example.com", "status": "pending", "created
   { "id": "uuid", "domain": "example.com", "status": "completed", "score": 74, "grade": "C", "created_at": "..." }
 ]
 ```
+
+### POST /api/schedules
+The domain follows the same rules as `POST /api/scans`, including the `409` response with `needs_confirmation` for an unconfirmed homograph. A domain that already has a schedule is refused with a `409` whose `detail` is a plain message. A success returns `201`. Creation is limited to 5 requests per minute per client IP address (`429` beyond).
+
+A new schedule is due immediately, then every 24 hours (`daily`) or 7 days (`weekly`).
+```json
+Request:  { "domain": "example.com", "frequency": "daily" }
+Response: {
+  "id": "uuid",
+  "domain": "example.com",
+  "frequency": "daily",
+  "next_run_at": "...",
+  "last_run_at": null,
+  "last_scan_id": null,
+  "last_run_error": null,
+  "last_alert_status": null,
+  "last_alert_at": null,
+  "last_alert_error": null,
+  "created_at": "...",
+  "scheduler_error": null,
+  "webhook_configured": true
+}
+```
+
+`last_run_at` is the start of the last run. `last_scan_id` is null when that scan has been deleted. `last_run_error` tells why the last run of this schedule failed.
+
+`scheduler_error` and `webhook_configured` are not stored and are the same for every schedule: they tell why the scheduler itself is failing, and whether `ALERT_WEBHOOK_URL` is set.
+
+The `last_alert_*` fields describe the last alert, and later runs without an alert leave them unchanged. `last_alert_error` tells why it was not sent: `HTTP 404`, `Request failed (ConnectError)` or, with the status `not_configured`, `ALERT_WEBHOOK_URL is not set`. It never contains the webhook URL.
+
+### GET /api/schedules
+Array of the objects above, sorted by domain.
+
+### PATCH /api/schedules/{id}
+Only the frequency can change: any other field is refused with a `422`. The next run is recomputed from the last one; a run already due stays due. Returns the updated schedule, or `404` if it does not exist.
+```json
+Request:  { "frequency": "weekly" }
+```
+
+### DELETE /api/schedules/{id}
+Returns `204` without a body, or `404` if the schedule does not exist. The scans it launched stay in the history until they are 90 days old.
