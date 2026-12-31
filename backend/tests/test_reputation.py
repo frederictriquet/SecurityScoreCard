@@ -19,6 +19,7 @@ from app.scanners.reputation import (
     _check_surbl_uribl,
     SURBL_BITS,
     URIBL_BITS,
+    ABUSEIPDB_URL,
     PHISHTANK_URL,
 )
 from app.scanners.base import FindingData
@@ -333,6 +334,68 @@ class TestReputationFullScan:
         ):
             await scanner.scan("nonexistent.example.com")
             mock_surbl.assert_called_once()
+
+
+class TestRepeatedAddresses:
+    """getaddrinfo returns each address once per socket type; only the network is faked."""
+
+    @pytest.fixture(autouse=True)
+    def network(self, monkeypatch):
+        import respx
+
+        monkeypatch.delenv("ABUSEIPDB_API_KEY", raising=False)
+        monkeypatch.delenv("PHISHTANK_API_KEY", raising=False)
+        resolver = AsyncMock(spec=dns.asyncresolver.Resolver)
+        resolver.resolve.side_effect = dns.resolver.NXDOMAIN
+        monkeypatch.setattr(dns.asyncresolver, "Resolver", lambda: resolver)
+        with respx.mock as self.router:
+            self.router.post(PHISHTANK_URL).mock(return_value=_phishtank_response(False))
+            yield
+
+    @staticmethod
+    def _resolve_to(monkeypatch, *addresses):
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args: [
+            (socket.AF_INET, kind, proto, "", (address, 0))
+            for address in addresses
+            for kind, proto in (
+                (socket.SOCK_STREAM, socket.IPPROTO_TCP),
+                (socket.SOCK_DGRAM, socket.IPPROTO_UDP),
+                (socket.SOCK_RAW, socket.IPPROTO_IP),
+            )
+        ])
+
+    async def test_listed_address_is_reported_and_penalized_once(self, scanner, monkeypatch):
+        lookups = []
+
+        def listed(query):
+            lookups.append(query)
+            return "127.0.0.2"
+
+        self._resolve_to(monkeypatch, "192.0.2.1")
+        monkeypatch.setattr(socket, "gethostbyname", listed)
+
+        result = await scanner.scan("example.com")
+
+        assert [f.title for f in result.findings] == ["IP 192.0.2.1 listed in Spamhaus ZEN"]
+        assert result.score == 80
+        assert lookups == ["1.2.0.192.zen.spamhaus.org"]
+
+    async def test_abuseipdb_is_queried_once_per_address_in_order(self, scanner, monkeypatch):
+        monkeypatch.setenv("ABUSEIPDB_API_KEY", "key")
+        self._resolve_to(monkeypatch, "198.51.100.7", "192.0.2.1")
+        route = self.router.get(ABUSEIPDB_URL).respond(
+            json={"data": {"abuseConfidenceScore": 60, "totalReports": 5}}
+        )
+
+        result = await scanner.scan("example.com")
+
+        assert [call.request.url.params["ipAddress"] for call in route.calls] == [
+            "198.51.100.7", "192.0.2.1",
+        ]
+        assert [f.title for f in result.findings] == [
+            "IP 198.51.100.7: abuse score 60/100", "IP 192.0.2.1: abuse score 60/100",
+        ]
+        assert result.score == 60
 
 
 # ===================================================================

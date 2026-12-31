@@ -88,9 +88,11 @@ class ReputationScanner(BaseScanner):
 
 
 def _resolve_ips(domain: str) -> list[str]:
+    """Distinct addresses of the domain, in the order of the resolver."""
     try:
         results = socket.getaddrinfo(domain, None)
-        return [str(r[4][0]) for r in results]
+        # getaddrinfo returns one entry per address and socket type
+        return list(dict.fromkeys(str(r[4][0]) for r in results))
     except OSError as exc:
         if is_unknown_host(exc):
             logger.debug("reputation: %s has no IP address", domain)
@@ -140,7 +142,7 @@ async def _check_abuseipdb(ips: list[str], api_key: str, findings: list) -> None
                 ))
             except (httpx.HTTPError, ValueError) as exc:
                 failures[ip] = exc
-    log_failed_probes(logger, "reputation: AbuseIPDB check", failures, len(set(ips)))
+    log_failed_probes(logger, "reputation: AbuseIPDB check", failures, len(ips))
 
 
 def _check_spamhaus_dns(ips: list[str], findings: list) -> None:
@@ -163,7 +165,7 @@ def _check_spamhaus_dns(ips: list[str], findings: list) -> None:
             # NXDOMAIN = not in the list, which is good
             if not is_unknown_host(exc):
                 failures[ip] = exc
-    log_failed_probes(logger, "reputation: Spamhaus check", failures, len(set(ips)))
+    log_failed_probes(logger, "reputation: Spamhaus check", failures, len(ips))
 
 
 def _registrable_domain(domain: str) -> str:
