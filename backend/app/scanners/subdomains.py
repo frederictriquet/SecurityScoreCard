@@ -176,7 +176,10 @@ async def _get_public(
 async def _get_pinned(
     client: httpx.AsyncClient, url: httpx.URL, addresses: list[str]
 ) -> httpx.Response:
-    """GET a URL from already validated addresses, without a second name lookup."""
+    """GET a URL from already validated addresses, without a second name lookup.
+
+    The body is not read: it is not used, and it can be endless.
+    """
     error: httpx.ConnectError | None = None
     for address in addresses:
         request = client.build_request(
@@ -188,7 +191,9 @@ async def _get_pinned(
         # The cookie jar only sees the IP address, which unrelated hosts can share.
         request.headers.pop("Cookie", None)
         try:
-            return await client.send(request)
+            response = await client.send(request, stream=True)
+            await response.aclose()
+            return response
         except httpx.ConnectError as exc:  # e.g. IPv6 address without IPv6 connectivity
             error = exc
     raise error or httpx.ConnectError(f"no address for {url.host}")

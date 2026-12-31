@@ -382,6 +382,31 @@ class TestProbeErrors:
 
 
 class TestPinnedConnection:
+    async def test_endless_body_is_not_read(self, fake_dns, monkeypatch):
+        """Through a real connection: an audio stream or a slow download has no end."""
+        monkeypatch.setattr("app.scanners.subdomains._is_public", lambda address: True)
+        fake_dns({"radio.example.com": ["127.0.0.1"]})
+
+        async def serve(reader, writer):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\n\r\n")
+                while True:
+                    writer.write(b"x" * 1024)
+                    await writer.drain()
+                    await asyncio.sleep(0.01)
+            except ConnectionError:
+                pass  # closed by the client
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with asyncio.timeout(5), server, _probe_client() as client:
+            response, _ = await _get_public(client, f"http://radio.example.com:{port}/")
+
+        assert response.status_code == 200
+
     async def test_each_host_gets_its_own_tls_session(self, fake_dns, monkeypatch, tmp_path):
         """Through real TLS connections, to two hosts that share an address.
 
