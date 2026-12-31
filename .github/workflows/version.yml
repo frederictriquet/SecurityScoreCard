@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      new_tag: ${{ steps.tag.outputs.new_tag }}
 
     steps:
       - uses: actions/checkout@v6
@@ -24,6 +26,8 @@ jobs:
           default_bump: false        # no bump when no commit type below is found
           release_branches: master
           tag_prefix: v
+          # Beyond 100 tags, the latest one could be missed and an old one released again.
+          fetch_all_tags: true
           # Commit type → bump
           # feat: → minor  (e.g. v1.0.0 → v1.1.0)
           # fix:  → patch  (e.g. v1.0.0 → v1.0.1)
@@ -35,3 +39,14 @@ jobs:
           echo "### 🏷️ New tag created" >> $GITHUB_STEP_SUMMARY
           echo "**${{ steps.tag.outputs.previous_tag }}** → **${{ steps.tag.outputs.new_tag }}**" >> $GITHUB_STEP_SUMMARY
           echo "Bump type: \`${{ steps.tag.outputs.release_type }}\`" >> $GITHUB_STEP_SUMMARY
+
+  release:
+    name: Release
+    needs: tag
+    if: needs.tag.outputs.new_tag != ''
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.new_tag }}
