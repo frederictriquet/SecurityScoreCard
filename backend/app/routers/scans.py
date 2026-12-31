@@ -3,10 +3,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 
+from app.batch import run_batch
 from app.database import get_db
 from app.limiter import limiter
 from app.models import Scan, ScanModule, ScanSchedule, now_utc
 from app.schemas import (
+    ScanBatchCreate,
     ScanCreate,
     ScanOut,
     ScanSummary,
@@ -23,6 +25,18 @@ SCAN_WITH_MODULES = selectinload(Scan.modules).options(
 )
 
 
+def _needs_confirmation(body: ScanCreate) -> bool:
+    return bool(body.homograph_explanation) and not body.confirm
+
+
+def _homograph_warning(body: ScanCreate) -> dict[str, str | None]:
+    return {
+        "explanation": body.homograph_explanation,
+        "domain": body.visible_domain,
+        "punycode": body.domain,
+    }
+
+
 def require_homograph_confirmation(body: ScanCreate) -> None:
     """Refuses (409) a homograph domain the user has not explicitly confirmed.
 
@@ -30,16 +44,33 @@ def require_homograph_confirmation(body: ScanCreate) -> None:
     danger, the visible form entered and the real Punycode form that would be
     scanned.
     """
-    if body.homograph_explanation and not body.confirm:
+    if _needs_confirmation(body):
+        raise HTTPException(
+            status_code=409,
+            detail={"needs_confirmation": True, **_homograph_warning(body)},
+        )
+
+
+def confirmed_batch(batch: ScanBatchCreate) -> ScanBatchCreate:
+    """Refuses (409) a batch with unconfirmed homographs, and lists them all.
+
+    A dependency rather than a call in the endpoint: it runs before the rate limit
+    is applied, so the refused request does not use up the client's quota.
+    """
+    unconfirmed = {
+        item.domain: _homograph_warning(item)
+        for item in batch.domains
+        if _needs_confirmation(item)
+    }
+    if unconfirmed:
         raise HTTPException(
             status_code=409,
             detail={
                 "needs_confirmation": True,
-                "explanation": body.homograph_explanation,
-                "domain": body.visible_domain,
-                "punycode": body.domain,
+                "domains": list(unconfirmed.values()),
             },
         )
+    return batch
 
 
 @router.post("", response_model=ScanOut, status_code=201)
@@ -63,6 +94,29 @@ async def create_scan(
         select(Scan).options(SCAN_WITH_MODULES).where(Scan.id == scan.id)
     )
     return result.scalar_one()
+
+
+@router.post("/batch", response_model=list[ScanSummary], status_code=201)
+@limiter.limit("1/minute")
+async def create_scan_batch(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    batch: ScanBatchCreate = Depends(confirmed_batch),
+    db: AsyncSession = Depends(get_db),
+):
+    """Launch one scan per distinct domain, in the order of the request.
+
+    The scans wait as ``pending`` for their turn; follow each one with
+    ``GET /api/scans/{id}``. The batch is refused as a whole when a domain is
+    invalid (422) or is an unconfirmed homograph (409).
+    """
+    domains = dict.fromkeys(item.domain for item in batch.domains)
+    scans = [Scan(domain=domain) for domain in domains]
+    db.add_all(scans)
+    await db.commit()
+
+    background_tasks.add_task(run_batch, [(scan.id, scan.domain) for scan in scans])
+    return scans
 
 
 @router.get("", response_model=list[ScanSummary])

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Annotated, Literal
-from pydantic import AfterValidator, BaseModel, computed_field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, computed_field, model_validator
 import re
 from urllib.parse import urlsplit
 
@@ -140,6 +140,15 @@ class ScanCreate(BaseModel):
                 "homograph_explanation": insp.homograph_explanation,
             }
         return data
+
+
+MAX_BATCH_DOMAINS = 20
+
+
+class ScanBatchCreate(BaseModel):
+    """Domains to scan together, each validated and confirmed like a single scan."""
+
+    domains: list[ScanCreate] = Field(min_length=1, max_length=MAX_BATCH_DOMAINS)
 
 
 def _as_utc(value: datetime) -> datetime:
