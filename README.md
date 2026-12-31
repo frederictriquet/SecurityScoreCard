@@ -13,7 +13,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 | **HTTP Headers** | HSTS, CSP, X-Frame-Options, X-Content-Type, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, Cache-Control, X-XSS-Protection | `httpx` |
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |
 | **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers, technology detection (CMS, frameworks) | `httpx`, HTML parser, regexes |
-| **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key. Domain: SURBL, URIBL, PhishTank | API / DNS |
+| **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key; network operator and registration country (Team Cymru). Domain: SURBL, URIBL, PhishTank | API / DNS |
 | **Subdomains** | Certificate Transparency (crt.sh), takeover detection, subdomains served over HTTP without a redirect to HTTPS | HTTP / HTTPS / DNS |
 | **Leaks (HIBP)** | Data breaches containing email addresses of the domain (needs an API key) | HaveIBeenPwned API |
 | **Ports & WHOIS** | Top 100 ports, dangerous port detection, service identification, WHOIS age/registrar | `nmap`, `python-whois` |
@@ -92,6 +92,7 @@ The same operations are available through the API: see [`/api/schedules`](docs/D
 - **Open relay, possible false positives**: the test stops before `DATA`, so a finding means that the server accepted the external recipient, not that it would deliver the message. A server can still reject the message after `DATA`. A server that trusts the network of the scanner can also accept the recipient without being open to everyone.
 - **Open relay, possible false negatives**: sender and recipient are both at `example.com`, whose DNS declares that it neither sends mail (SPF `-all`) nor receives it (null MX). A server that checks these records can refuse the test and still relay to other domains.
 - **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
+- **IP country and operator**: the country is the one where the address block is registered, which can differ from the location of the server. Behind a CDN, both describe the CDN, not the hosting provider of the site.
 - **Subdomain probes**: the takeover and plain HTTP checks cover at most 30 subdomains, the first in alphabetical order. The others are not checked, and nothing in the results says so. A subdomain is not contacted if one of its addresses is not public (private, loopback, link-local...), so that a scan cannot reach the internal network of the scanner. The same rule applies to each redirect. Skipped subdomains give no finding and no warning.
 - **Scheduled scans, server down**: a server that no longer responds while its DNS still answers does not always lower the score, so it may not trigger an alert. Do not rely on the alerts to monitor availability.
 
@@ -207,7 +208,7 @@ backend/
       dns.py           13 DNS checks
       tls.py           18 TLS/SSL checks
       headers.py       Headers, cookies, web content, exposed files
-      reputation.py    AbuseIPDB / Spamhaus
+      reputation.py    AbuseIPDB / Spamhaus, SURBL / URIBL, PhishTank, Team Cymru
       subdomains.py    crt.sh, takeover detection, plain HTTP
       leaks.py         HaveIBeenPwned
       ports.py         nmap port scan + WHOIS

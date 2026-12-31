@@ -81,6 +81,13 @@ Steps:
 
 **Fallback**: if no API key, Spamhaus DNS-based check (free, no API).
 
+**Network operator and country** (check 10.5): each public IP gives one info finding, built from the TXT records of [Team Cymru](https://www.team-cymru.com/ip-asn-mapping) (free, no key):
+
+1. `<reversed IPv4>.origin.asn.cymru.com` or `<reversed IPv6 nibbles>.origin6.asn.cymru.com` gives the numbers of the networks (ASN) that announce the address and the country of its block. If several blocks contain the address, only the smallest one counts.
+2. `AS<number>.asn.cymru.com` gives the name of the operator. If this lookup fails, the finding shows the ASN alone.
+
+The country is the one where the address block is registered, not the location of the server, and the operator can be a CDN placed in front of the site. `raw_data` holds `ip`, `country` and `networks` (a list of `asn` and `operator`). An address that no network announces gives no finding. A failed or malformed answer is logged as a warning and never changes the score.
+
 ---
 
 ## Subdomains Scanner (`subdomains.py`)

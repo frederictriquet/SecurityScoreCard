@@ -166,7 +166,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 | 10.2 | Services identified on open ports | medium | [x] | `nmap -sV --version-light` — XML parsing |
 | 10.3 | Dangerous ports exposed (3389, 445, 1433, 3306) | high | [x] | 14 dangerous ports detected (FTP, Telnet, SMB, RDP, DB…) |
 | 10.4 | WHOIS — registration date, registrar | info | [x] | `python-whois` — alert if domain < 30 days |
-| 10.5 | IP geolocation | info | [ ] | Free API (ip-api.com) |
+| 10.5 | IP country and network operator | info | [x] | Team Cymru IP to ASN mapping (free, DNS queries, no key), in `reputation.py`. One finding per public IP. The country is the one where the address block is registered, not the location of the server; the operator can be a CDN. Failed lookup → logged, never penalized |
 
 > **`nmap`**: network scanner. Installation in the Docker image: `apt-get install -y nmap`. Run in unprivileged mode (`-sT` connect scan). Parse the XML output (`-oX`).
 

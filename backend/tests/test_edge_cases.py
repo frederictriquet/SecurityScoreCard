@@ -430,6 +430,14 @@ class TestExoticDomains:
 
 
 class TestReputationEdgeCases:
+    @pytest.fixture(autouse=True)
+    def resolver(self, monkeypatch):
+        """No DNS query leaves the tests: every name is unknown."""
+        resolver = AsyncMock(spec=dns.asyncresolver.Resolver)
+        resolver.resolve.side_effect = dns.resolver.NXDOMAIN
+        monkeypatch.setattr(dns.asyncresolver, "Resolver", lambda: resolver)
+        return resolver
+
     async def test_domain_resolves_to_ipv6_only(self):
         """An IPv6-only domain does not crash Spamhaus (IPv6 not supported)."""
         scanner = ReputationScanner()
@@ -445,7 +453,7 @@ class TestReputationEdgeCases:
         assert isinstance(result, ScanResult)
         assert result.score == 100  # IPv6 skip → no finding
 
-    async def test_domain_resolves_to_mixed_ipv4_ipv6(self):
+    async def test_domain_resolves_to_mixed_ipv4_ipv6(self, resolver):
         """A domain with IPv4 + IPv6 → only IPv4 is checked via Spamhaus."""
         scanner = ReputationScanner()
         import socket
@@ -465,6 +473,8 @@ class TestReputationEdgeCases:
         # No finding (IP not listed = gaierror = OK)
         reputation_findings = [f for f in result.findings if f.severity != "info"]
         assert len(reputation_findings) == 0
+        # 2001:db8::1 is not public: its network is not looked up
+        resolver.resolve.assert_awaited_once_with("34.216.184.93.origin.asn.cymru.com", "TXT")
 
 
 # ===================================================================

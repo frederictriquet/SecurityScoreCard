@@ -91,6 +91,17 @@ def _no_external_io():
 # ===================================================================
 
 
+IPV6_ORIGIN = "6.4.9.1.8.c.5.2.3.9.8.1.8.4.2.0.1.0.0.0.0.2.2.0.0.0.8.2.6.0.6.2.origin6.asn.cymru.com"
+
+# Team Cymru records of the addresses that the tests give to the scanned domains.
+CYMRU_RECORDS = {
+    "34.216.184.93.origin.asn.cymru.com": "64500 | 93.184.216.0/24 | US | arin | 2008-06-02",
+    IPV6_ORIGIN: "64501 | 2606:2800:220::/48 | NL | ripencc | 2012-01-01",
+    "AS64500.asn.cymru.com": "64500 | US | arin | 2007-03-19 | EDGE - Edge Networks, Inc., US",
+    "AS64501.asn.cymru.com": "64501 | DE | ripencc | 2010-01-01 | HOSTER - Hoster GmbH, DE",
+}
+
+
 def _dns_mock():
     """Return a DNS mock that simulates a well-configured domain."""
     resolver = AsyncMock(spec=dns.asyncresolver.Resolver)
@@ -110,6 +121,10 @@ def _dns_mock():
 
     async def fake_resolve(name, rdtype):
         if rdtype == "TXT":
+            if name.endswith(".asn.cymru.com"):
+                if name not in CYMRU_RECORDS:
+                    raise dns.resolver.NXDOMAIN()
+                return [dns.rdata.from_text("IN", "TXT", f'"{CYMRU_RECORDS[name]}"')]
             if name.startswith("_dmarc."):
                 return [FakeRecord('"v=DMARC1; p=reject; rua=mailto:d@test.com"')]
             if name.startswith("_mta-sts."):
@@ -821,6 +836,95 @@ class TestOpenRelayIntegration:
             module = await self._dns_module(client, port)
         assert self._relay_findings(module) == []
         assert module["score"] == baseline["score"]
+
+
+# ===================================================================
+# Network operator and registration country of the addresses
+# ===================================================================
+
+
+class TestNetworkIntegration:
+    """Check 10.5, from the API request to the API response, with a simulated DNS."""
+
+    ADDRESSES = ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+
+    async def _scan(self, client, fake_dns, resolver):
+        """Scan a domain with an IPv4 and an IPv6 address, return its reputation module."""
+        from app.scanners.orchestrator import run_scan
+
+        fake_dns({"network-test.com": self.ADDRESSES})
+        rep_patches = _reputation_patches()
+        with (
+            patch("app.scanners.dns.dns.asyncresolver.Resolver", return_value=resolver),
+            patch("app.scanners.tls._get_cert_info", new_callable=AsyncMock, return_value=_ssl_mock_context()),
+            patch("app.scanners.testssl_runner.is_available", return_value=False),
+            rep_patches["spamhaus"],
+            rep_patches["env_key"],
+            patch("app.scanners.subdomains._fetch_subdomains", new_callable=AsyncMock, return_value=set()),
+            patch("app.scanners.ports.is_available", return_value=False),
+            patch("app.scanners.ports._check_whois", new_callable=AsyncMock),
+            respx.mock(assert_all_called=False) as router,
+        ):
+            router.route(host="network-test.com").respond(200, text="<html></html>")
+            # Submitted as a URL: the validator reduces it to the domain.
+            resp = await client.post("/api/scans", json={"domain": "https://Network-Test.com/contact"})
+            assert resp.json()["domain"] == "network-test.com"
+            scan_id = resp.json()["id"]
+            await run_scan(scan_id, resp.json()["domain"])
+            data = (await client.get(f"/api/scans/{scan_id}")).json()
+
+        assert data["status"] == "completed"
+        module = next(m for m in data["modules"] if m["name"] == "reputation")
+        assert module["status"] == "completed"
+        return module
+
+    async def test_each_address_gives_an_info_finding(self, client, fake_dns, isolated_db):
+        module = await self._scan(client, fake_dns, _dns_mock())
+
+        assert (module["score"], module["logs"]) == (100, [])
+        findings = {f["title"]: f for f in module["findings"]}
+        assert set(findings) == {
+            "IP 93.184.216.34: network EDGE - Edge Networks, Inc. (AS64500), "
+            "address block registered in US",
+            "IP 2606:2800:220:1:248:1893:25c8:1946: network HOSTER - Hoster GmbH (AS64501), "
+            "address block registered in NL",
+        }
+        for finding in findings.values():
+            assert finding["severity"] == "info"
+            assert "not necessarily the location of the server" in finding["description"]
+            assert "can be a CDN" in finding["description"]
+
+        # The API does not expose raw_data: read it from the database.
+        async with isolated_db() as session:
+            rows = await session.scalars(
+                select(Finding.raw_data).where(Finding.title.in_(findings))
+            )
+            raw_data = {data["ip"]: data for data in map(json.loads, rows)}
+        assert raw_data == {
+            "93.184.216.34": {
+                "ip": "93.184.216.34",
+                "country": "US",
+                "networks": [{"asn": 64500, "operator": "EDGE - Edge Networks, Inc."}],
+            },
+            "2606:2800:220:1:248:1893:25c8:1946": {
+                "ip": "2606:2800:220:1:248:1893:25c8:1946",
+                "country": "NL",
+                "networks": [{"asn": 64501, "operator": "HOSTER - Hoster GmbH"}],
+            },
+        }
+
+    async def test_unavailable_dns_is_logged_and_costs_nothing(self, client, fake_dns):
+        available = await self._scan(client, fake_dns, _dns_mock())
+        resolver = _dns_mock()
+        resolver.resolve = AsyncMock(side_effect=dns.resolver.LifetimeTimeout(timeout=5, errors=[]))
+
+        module = await self._scan(client, fake_dns, resolver)
+
+        assert module["findings"] == []
+        assert module["score"] == available["score"]
+        [log] = module["logs"]
+        assert log["level"] == "warning"
+        assert "network operator lookup incomplete: 2 of 2 probes failed" in log["message"]
 
 
 # ===================================================================

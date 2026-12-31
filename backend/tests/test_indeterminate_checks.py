@@ -441,6 +441,65 @@ class TestReputation:
         assert "blocklist lookup failed for example.com.multi.surbl.org" in surbl
         assert "URIBL refused the query for example.com" in uribl
 
+    ORIGIN = ("8.8.8.8.origin.asn.cymru.com", "TXT")
+    OPERATOR = ("AS64500.asn.cymru.com", "TXT")
+    TIMEOUT = dns.resolver.LifetimeTimeout(timeout=5, errors=[])
+
+    def _public_address(self, monkeypatch, dns_zone):
+        monkeypatch.setattr(
+            reputation.socket, "getaddrinfo", lambda *a: [(None, None, None, "", ("8.8.8.8", 0))]
+        )
+        dns_zone[self.ORIGIN] = [FakeTxtRecord('"64500 | 8.8.8.0/24 | US | arin | 2023-12-28"')]
+        dns_zone[self.OPERATOR] = [FakeTxtRecord('"64500 | US | arin | 2000-03-30 | EDGE, US"')]
+
+    async def test_network_lookup(self, monkeypatch, dns_zone):
+        self._public_address(monkeypatch, dns_zone)
+
+        assert await _run(monkeypatch, ReputationScanner()) == (
+            100, ["IP 8.8.8.8: network EDGE (AS64500), address block registered in US"], []
+        )
+
+    async def test_unannounced_address(self, monkeypatch, dns_zone):
+        self._public_address(monkeypatch, dns_zone)
+        del dns_zone[self.ORIGIN]
+
+        assert await _run(monkeypatch, ReputationScanner()) == (100, [], [])
+
+    @pytest.mark.parametrize("answer, cause", [
+        (TIMEOUT, "resolution lifetime expired"),
+        (dns.resolver.NoNameservers(), "nameservers failed"),
+        ([FakeTxtRecord('"maintenance"')], "unexpected answer 'maintenance'"),
+        ([FakeTxtRecord('""')], "unexpected answer ''"),
+        ([FakeTxtRecord('"none | 8.8.8.0/24 | US | arin | "')], "unexpected answer 'none |"),
+        ([FakeTxtRecord('"64500 | 8.8.8.0 | US | arin | "')], "unexpected answer '64500 |"),
+    ])
+    async def test_network_unavailable(self, monkeypatch, dns_zone, answer, cause):
+        self._public_address(monkeypatch, dns_zone)
+        dns_zone[self.ORIGIN] = answer
+
+        score, findings, [message] = await _run(monkeypatch, ReputationScanner())
+
+        assert (score, findings) == (100, [])
+        assert "network operator lookup incomplete: 1 of 1 probes failed (8.8.8.8)" in message
+        assert cause in message
+
+    @pytest.mark.parametrize("answer, cause", [
+        (TIMEOUT, "resolution lifetime expired"),
+        ([FakeTxtRecord('"64500 | US | arin"')], "unexpected answer '64500 | US | arin'"),
+    ])
+    async def test_network_operator_unavailable(self, monkeypatch, dns_zone, answer, cause):
+        """The country and the ASN are still reported."""
+        self._public_address(monkeypatch, dns_zone)
+        dns_zone[self.OPERATOR] = answer
+
+        score, findings, [message] = await _run(monkeypatch, ReputationScanner())
+
+        assert (score, findings) == (
+            100, ["IP 8.8.8.8: network AS64500, address block registered in US"]
+        )
+        assert "1 of 2 probes failed (AS64500)" in message
+        assert cause in message
+
     @pytest.mark.parametrize("error, logged", [(NOT_FOUND, 0), (TEMPORARY_FAILURE, 1)])
     async def test_unresolved_domain(self, monkeypatch, error, logged):
         def lookup(*args):

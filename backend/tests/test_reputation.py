@@ -1,5 +1,7 @@
 """Tests for app.scanners.reputation — ReputationScanner, AbuseIPDB, Spamhaus."""
 
+import json
+
 import pytest
 from unittest.mock import patch, AsyncMock, MagicMock
 import socket
@@ -23,7 +25,7 @@ from app.scanners.reputation import (
     PHISHTANK_URL,
 )
 from app.scanners.base import FindingData
-from tests.conftest import FakeDnsAnswer
+from tests.conftest import FakeDnsAnswer, FakeTxtRecord
 
 
 class FakeARecord:
@@ -39,6 +41,30 @@ class FakeARecord:
 @pytest.fixture
 def scanner():
     return ReputationScanner()
+
+
+@pytest.fixture
+def queries() -> list[str]:
+    """Names that the scanner asked to the DNS."""
+    return []
+
+
+@pytest.fixture(autouse=True)
+def dns_zone(monkeypatch, queries):
+    """TXT records served to the scanner: {name: [text, ...]}. Any other name is unknown.
+
+    No DNS query leaves the tests; those that need other answers patch the resolver.
+    """
+    zone: dict[str, list[str]] = {}
+
+    async def resolve(self, name, rdtype):
+        queries.append(name)
+        if rdtype != "TXT" or name not in zone:
+            raise dns.resolver.NXDOMAIN
+        return FakeDnsAnswer([FakeTxtRecord(f'"{text}"') for text in zone[name]])
+
+    monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", resolve)
+    return zone
 
 
 # ===================================================================
@@ -396,6 +422,78 @@ class TestRepeatedAddresses:
             "IP 198.51.100.7: abuse score 60/100", "IP 192.0.2.1: abuse score 60/100",
         ]
         assert result.score == 60
+
+
+# ===================================================================
+# Network operator and registration country
+# ===================================================================
+
+
+class TestNetwork:
+    @pytest.fixture(autouse=True)
+    def other_checks(self):
+        surbl, _, spamhaus, env = _phishtank_scan_patches()
+        with (
+            surbl, spamhaus, env,
+            patch("app.scanners.reputation._check_phishtank", new_callable=AsyncMock),
+        ):
+            yield
+
+    @staticmethod
+    async def _networks(scanner, *ips):
+        with patch("app.scanners.reputation._resolve_ips", return_value=list(ips)):
+            result = await scanner.scan("example.com")
+        assert result.score == 100
+        assert {f.severity for f in result.findings} <= {"info"}
+        return [json.loads(f.raw_data) for f in result.findings]
+
+    async def test_address_announced_by_several_networks(self, scanner, dns_zone):
+        dns_zone["8.8.8.8.origin.asn.cymru.com"] = ["64500 64501 | 8.8.8.0/24 | US | arin | "]
+        dns_zone["AS64500.asn.cymru.com"] = ["64500 | US | arin | 2000-03-30 | ONE, US"]
+        dns_zone["AS64501.asn.cymru.com"] = ["64501 | FR | ripencc | 2000-03-30 | TWO, FR"]
+
+        assert await self._networks(scanner, "8.8.8.8") == [{
+            "ip": "8.8.8.8",
+            "country": "US",
+            "networks": [{"asn": 64500, "operator": "ONE"}, {"asn": 64501, "operator": "TWO"}],
+        }]
+
+    async def test_smallest_block_wins(self, scanner, dns_zone):
+        dns_zone["8.8.8.8.origin.asn.cymru.com"] = [
+            "64500 | 8.0.0.0/9 | US | arin | 1992-12-01",
+            "64501 | 8.8.8.0/24 | FR | ripencc | 2023-12-28",
+            "64502 | 8.8.8.0/24 | FR | ripencc | 2023-12-28",
+        ]
+
+        [network] = await self._networks(scanner, "8.8.8.8")
+
+        assert network["country"] == "FR"
+        assert [n["asn"] for n in network["networks"]] == [64501, 64502]
+
+    async def test_missing_country_and_operator(self, scanner, dns_zone):
+        dns_zone["8.8.8.8.origin.asn.cymru.com"] = ["64500 | 8.8.8.0/24 |  | arin | "]
+
+        assert await self._networks(scanner, "8.8.8.8") == [
+            {"ip": "8.8.8.8", "country": None, "networks": [{"asn": 64500, "operator": None}]}
+        ]
+
+    async def test_shared_network_is_looked_up_once(self, scanner, dns_zone, queries):
+        for address in ("8.8.8.8", "4.4.8.8"):  # reversed
+            dns_zone[f"{address}.origin.asn.cymru.com"] = ["64500 | 8.8.0.0/16 | US | arin | "]
+        dns_zone["AS64500.asn.cymru.com"] = ["64500 | US | arin | 2000-03-30 | EDGE, US"]
+
+        networks = await self._networks(scanner, "8.8.8.8", "8.8.4.4")
+
+        assert [(n["ip"], n["networks"][0]["operator"]) for n in networks] == [
+            ("8.8.8.8", "EDGE"), ("8.8.4.4", "EDGE"),
+        ]
+        assert queries.count("AS64500.asn.cymru.com") == 1
+
+    async def test_non_public_addresses_are_not_looked_up(self, scanner, queries):
+        assert await self._networks(
+            scanner, "10.0.0.1", "127.0.0.1", "100.64.0.1", "::1", "fe80::1", "fd00::1"
+        ) == []
+        assert queries == []
 
 
 # ===================================================================

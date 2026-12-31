@@ -22,7 +22,7 @@ backend/          → FastAPI + SQLAlchemy async + aiosqlite (Python 3.12)
       dns.py          → SPF, DMARC, DKIM, DNSSEC, MX, CAA, MTA-STS, DANE
       tls.py          → Certificate, TLS versions, ciphers, key, signature
       headers.py      → HTTP headers, cookies, SRI, mixed content, CORS, exposed files
-      reputation.py   → AbuseIPDB / Spamhaus
+      reputation.py   → AbuseIPDB / Spamhaus, SURBL / URIBL, PhishTank, IP country and operator (Team Cymru)
       subdomains.py   → crt.sh, takeover detection, subdomains served over plain HTTP
       leaks.py        → HaveIBeenPwned
 frontend/         → SvelteKit 3 / Svelte 5 (static build via adapter-static) + nginx

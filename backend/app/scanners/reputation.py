@@ -1,18 +1,26 @@
+import asyncio
 import base64
+import ipaddress
+import json
 import logging
 import os
+import re
 import socket
+from typing import cast
+
 import httpx
 
 import dns.exception
 import dns.resolver
 import dns.asyncresolver
+import dns.rdtypes.ANY.TXT
 
 from app.scanners.base import (
     BaseScanner,
     FindingData,
     ScanResult,
     describe_error,
+    is_public_address,
     is_unknown_host,
     log_failed_probes,
 )
@@ -22,6 +30,13 @@ logger = logging.getLogger(__name__)
 ABUSEIPDB_URL = "https://api.abuseipdb.com/api/v2/check"
 SPAMHAUS_ZEN = "zen.spamhaus.org"
 PHISHTANK_URL = "https://checkurl.phishtank.com/checkurl/"
+
+# Team Cymru IP to ASN mapping, a free DNS service: https://www.team-cymru.com/ip-asn-mapping
+CYMRU_ZONE = "asn.cymru.com"
+# "<ASN> [<ASN>...] | <prefix> | <country> | <registry> | <date>", the country can be empty
+CYMRU_ORIGIN = re.compile(r"([0-9]+(?: [0-9]+)*) *\| *[0-9a-fA-F.:]+/([0-9]+) *\| *([A-Z]{2})? *\|")
+# "<ASN> | <country> | <registry> | <date> | <operator>, <country>"
+CYMRU_OPERATOR = re.compile(r"[0-9]+ *\|(?:[^|]*\|){3} *(\S.*?)(?:, [A-Z]{2})?$")
 
 # Domain-based DNSBLs (queried with the registrable domain, unlike Spamhaus ZEN
 # which is IP-based). A 127.0.0.x answer means listed; the last octet is a
@@ -83,6 +98,8 @@ class ReputationScanner(BaseScanner):
             await _check_abuseipdb(ips, api_key, findings)
         else:
             _check_spamhaus_dns(ips, findings)
+
+        await _check_network(ips, findings)
 
         return ScanResult.from_findings(findings)
 
@@ -166,6 +183,116 @@ def _check_spamhaus_dns(ips: list[str], findings: list) -> None:
             if not is_unknown_host(exc):
                 failures[ip] = exc
     log_failed_probes(logger, "reputation: Spamhaus check", failures, len(ips))
+
+
+async def _query_cymru(resolver: dns.asyncresolver.Resolver, name: str) -> list[str]:
+    """Texts published by Team Cymru under a name, none if the name is unknown."""
+    try:
+        answers = await resolver.resolve(f"{name}.{CYMRU_ZONE}", "TXT")
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        logger.debug("reputation: Team Cymru has no record for %s", name)
+        return []
+    return [
+        b"".join(cast(dns.rdtypes.ANY.TXT.TXT, record).strings).decode(errors="replace").strip()
+        for record in answers
+    ]
+
+
+def _origin_name(ip: str) -> str:
+    """Name of the origin record of an address: ``8.8.8.8.origin``, ``<nibbles>.origin6``."""
+    reverse = ipaddress.ip_address(ip).reverse_pointer
+    if reverse.endswith(".ip6.arpa"):
+        return f"{reverse.removesuffix('.ip6.arpa')}.origin6"
+    return f"{reverse.removesuffix('.in-addr.arpa')}.origin"
+
+
+def _parse_origin(texts: list[str]) -> tuple[list[int], str | None]:
+    """ASNs announcing an address, and the registration country of its block.
+
+    An address can belong to several announced blocks, one record each: only the
+    smallest block counts, since it is the one that routes the address.
+    """
+    origins: list[tuple[int, list[int], str | None]] = []
+    for text in texts:
+        match = CYMRU_ORIGIN.match(text)
+        if not match:
+            raise ValueError(f"unexpected answer {text!r}")
+        asns, length, country = match.groups()
+        origins.append((int(length), [int(asn) for asn in asns.split()], country))
+    smallest = max(length for length, _, _ in origins)
+    kept = [(asns, country) for length, asns, country in origins if length == smallest]
+    return (
+        list(dict.fromkeys(asn for asns, _ in kept for asn in asns)),
+        next((country for _, country in kept if country), None),
+    )
+
+
+def _parse_operator(text: str) -> str:
+    match = CYMRU_OPERATOR.match(text)
+    if not match:
+        raise ValueError(f"unexpected answer {text!r}")
+    return match[1]
+
+
+async def _check_network(ips: list[str], findings: list[FindingData]) -> None:
+    """Report the network operator and the registration country of each public address [SPEC-10.5].
+
+    Informative only: a failed lookup is logged and never changes the score.
+    """
+    public = [ip for ip in ips if is_public_address(ip)]
+    if not public:
+        return
+    resolver = dns.asyncresolver.Resolver()
+    failures: dict[str, BaseException | str] = {}
+
+    async def find_origin(ip: str) -> tuple[list[int], str | None] | None:
+        try:
+            texts = await _query_cymru(resolver, _origin_name(ip))
+            return _parse_origin(texts) if texts else None
+        except (dns.exception.DNSException, ValueError) as exc:
+            failures[ip] = exc
+            return None
+
+    async def find_operator(asn: int) -> str | None:
+        try:
+            texts = await _query_cymru(resolver, f"AS{asn}")
+            return _parse_operator(texts[0]) if texts else None
+        except (dns.exception.DNSException, ValueError) as exc:
+            failures[f"AS{asn}"] = exc
+            return None
+
+    origins = await asyncio.gather(*(find_origin(ip) for ip in public))
+    # The addresses of a domain often share the same network: look up each one once.
+    all_asns = list(dict.fromkeys(asn for origin in origins if origin for asn in origin[0]))
+    names = await asyncio.gather(*(find_operator(asn) for asn in all_asns))
+    operators = dict(zip(all_asns, names))
+
+    for ip, origin in zip(public, origins):
+        if origin is None:
+            continue
+        asns, country = origin
+        networks = " / ".join(
+            f"{operators[asn]} (AS{asn})" if operators[asn] else f"AS{asn}" for asn in asns
+        )
+        registration = f"registered in {country}" if country else "with no registration country"
+        findings.append(FindingData(
+            severity="info",
+            title=f"IP {ip}: network {networks}, address block {registration}",
+            description=(
+                f"The IP is announced on the Internet by {networks} and belongs to an address "
+                f"block {registration} (source: Team Cymru). The country is the one where the "
+                "block is registered, not necessarily the location of the server. The operator "
+                "can be a CDN placed in front of the site rather than its hosting provider."
+            ),
+            raw_data=json.dumps({
+                "ip": ip,
+                "country": country,
+                "networks": [{"asn": asn, "operator": operators[asn]} for asn in asns],
+            }),
+        ))
+    log_failed_probes(
+        logger, "reputation: network operator lookup", failures, len(public) + len(all_asns)
+    )
 
 
 def _registrable_domain(domain: str) -> str:

@@ -116,7 +116,7 @@ class BaseScanner(ABC):
 | `dns.py` | dnspython (public resolver) | SPF, DMARC, DKIM, DNSSEC, MX, NS |
 | `tls.py` | ssl stdlib + httpx | TLS version, cert expiration, chain, cipher suites |
 | `headers.py` | httpx HEAD | HSTS, CSP, X-Frame-Options, X-Content-Type, Referrer-Policy |
-| `reputation.py` | AbuseIPDB free API | IP reputation score, number of reports |
+| `reputation.py` | AbuseIPDB free API, Team Cymru (DNS) | IP reputation score, number of reports, network operator and registration country of each IP |
 | `subdomains.py` | crt.sh API | List of subdomains via Certificate Transparency |
 | `leaks.py` | HIBP API (domain) | Number of breaches associated with the domain |
 
