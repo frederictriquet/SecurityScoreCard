@@ -132,11 +132,19 @@ async def run_scan(scan_id: str, domain: str) -> None:
 
         await session.commit()
 
-    # Run all scanners in parallel, each with its own session
-    await asyncio.gather(*[
-        run_single_scanner(scanner, domain, scan_id)
-        for scanner in SCANNERS
-    ])
+    # Run all scanners in parallel, each with its own session. When one of them
+    # cannot record its result, the others are still waited for: once this function
+    # has raised, the caller can rely on nothing running for this scan any more.
+    outcomes = await asyncio.gather(
+        *[run_single_scanner(scanner, domain, scan_id) for scanner in SCANNERS],
+        return_exceptions=True,
+    )
+    errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    if errors:
+        # Only one can be raised.
+        for error in errors[1:]:
+            logger.error("Scan %s of %s also failed with", scan_id, domain, exc_info=error)
+        raise errors[0]
 
     # Compute the global score
     async with AsyncSessionLocal() as session:
