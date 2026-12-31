@@ -13,7 +13,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 | **HTTP Headers** | HSTS, CSP, X-Frame-Options, X-Content-Type, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, Cache-Control, X-XSS-Protection | `httpx` |
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |
 | **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers, technology detection (CMS, frameworks) | `httpx`, HTML parser, regexes |
-| **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key; network operator and registration country (Team Cymru). Domain: SURBL, URIBL, PhishTank | API / DNS |
+| **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key; network operator and registration country (Team Cymru). Domain: SURBL, URIBL, PhishTank, Google Safe Browsing (needs an API key, non-commercial use only) | API / DNS |
 | **Subdomains** | Certificate Transparency (crt.sh), takeover detection, subdomains served over HTTP without a redirect to HTTPS | HTTP / HTTPS / DNS |
 | **Leaks (HIBP)** | Data breaches containing email addresses of the domain (needs an API key) | HaveIBeenPwned API |
 | **Ports & WHOIS** | Top 100 ports, dangerous port detection, service identification, WHOIS age/registrar | `nmap`, `python-whois` |
@@ -135,6 +135,10 @@ The same operations are available through the API: see [`/api/schedules`](docs/D
 - **Open relay, possible false positives**: the test stops before `DATA`, so a finding means that the server accepted the external recipient, not that it would deliver the message. A server can still reject the message after `DATA`. A server that trusts the network of the scanner can also accept the recipient without being open to everyone.
 - **Open relay, possible false negatives**: sender and recipient are both at `example.com`, whose DNS declares that it neither sends mail (SPF `-all`) nor receives it (null MX). A server that checks these records can refuse the test and still relay to other domains.
 - **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
+- **Google Safe Browsing, non-commercial use only**: the [terms of Google](https://developers.google.com/safe-browsing/terms) forbid commercial use of this API without a separate agreement. Google defines non-commercial as "not for sale or revenue generating purposes" in its [usage restrictions](https://developers.google.com/safe-browsing/v4/usage-limits), and offers [Web Risk](https://cloud.google.com/security/products/web-risk) for commercial use. Leave `GOOGLE_SAFE_BROWSING_API_KEY` empty if your use is commercial.
+- **Google Safe Browsing, data sent to Google**: each scan sends the scanned host and its registrable domain. Google may use them for its own services and share them with third parties.
+- **Google Safe Browsing, age of the results**: a finding describes the time of the scan. Google does not allow a site to be presented as unsafe on information older than 30 minutes: run the scan again before you rely on an older finding or share it.
+- **Google Safe Browsing, quota and failures**: Google publishes no figure for the default quota, which is shown in the [Google Cloud console](https://console.cloud.google.com/apis/api/safebrowsing.googleapis.com/quotas). A refused key, an exhausted quota or an outage gives no finding and does not affect the score, but leaves a warning in the diagnostics of the module.
 - **IP country and operator**: the country is the one where the address block is registered, which can differ from the location of the server. Behind a CDN, both describe the CDN, not the hosting provider of the site.
 - **Domains that lead to an internal address**: a public domain that resolves to a private or loopback address is scanned like any other. The port scan, the TLS checks and the HTTP requests to the domain then contact this address from the backend container. The HTTP requests also follow redirects to any address, so a domain hosted on a public address can lead to an internal one. The mail servers (MX) and name servers (NS) of the domain are contacted without an address check either. The results can reveal services of the backend container, of its Docker network or of the internal network of the server: open ports, software names and versions, exposed files, excerpts of HTML comments. Only let people you trust launch scans: see [VPS Deployment](#vps-deployment).
 - **Subdomain probes**: the takeover and plain HTTP checks cover at most 30 subdomains, the first in alphabetical order. The others are not checked, and nothing in the results says so. A subdomain is not contacted if one of its addresses is not public (private, loopback, link-local...), so that these probes cannot reach the internal network of the scanner. The same rule applies to each redirect. Skipped subdomains give no finding and no warning.
@@ -238,6 +242,7 @@ npm run dev   # http://localhost:5173
 |----------|-------------|----------|
 | `ABUSEIPDB_API_KEY` | AbuseIPDB API key (free tier) | No — falls back to Spamhaus DNS |
 | `PHISHTANK_API_KEY` | PhishTank API key (raises the rate limit) | No — works without a key |
+| `GOOGLE_SAFE_BROWSING_API_KEY` | Key of a Google Cloud project where the [Safe Browsing API](https://developers.google.com/safe-browsing/reference) is enabled (free, non-commercial use only: see [Known limitations](#known-limitations)). Apply a change with `./dev.sh up`: `restart` does not reload `.env` | No — without it, the Safe Browsing check is skipped |
 | `HIBP_API_KEY` | [Have I Been Pwned API key](https://haveibeenpwned.com/Dashboard#ApiKey) (paid subscription). Each scanned domain must also be verified in the HIBP account | No — without it, the Leaks module is excluded from the score |
 | `OPEN_RELAY_CHECK` | Enables the [open relay test](#before-you-scan) of the mail servers: `1`, `true` or `yes`. Any other value leaves it disabled. Apply a change with `./dev.sh up`: `restart` does not reload `.env` | No — disabled by default |
 | `ALERT_WEBHOOK_URL` | Slack-compatible incoming webhook that receives an alert when the score of a scheduled domain drops or when its scan is incomplete: see [Scheduled scans and alerts](#scheduled-scans-and-alerts). Keep it secret: whoever knows the URL can post to the channel. Apply a change with `./dev.sh up` | No — without it, alerts are not sent |
@@ -263,7 +268,7 @@ backend/
       dns.py           13 DNS checks
       tls.py           18 TLS/SSL checks
       headers.py       Headers, cookies, web content, exposed files
-      reputation.py    AbuseIPDB / Spamhaus, SURBL / URIBL, PhishTank, Team Cymru
+      reputation.py    AbuseIPDB / Spamhaus, SURBL / URIBL, PhishTank, Safe Browsing, Team Cymru
       subdomains.py    crt.sh, takeover detection, plain HTTP
       leaks.py         HaveIBeenPwned
       ports.py         nmap port scan + WHOIS

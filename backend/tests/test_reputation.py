@@ -1,8 +1,10 @@
 """Tests for app.scanners.reputation — ReputationScanner, AbuseIPDB, Spamhaus."""
 
 import json
+import logging
 
 import pytest
+import respx
 from unittest.mock import patch, AsyncMock, MagicMock
 import socket
 
@@ -23,6 +25,7 @@ from app.scanners.reputation import (
     URIBL_BITS,
     ABUSEIPDB_URL,
     PHISHTANK_URL,
+    SAFE_BROWSING_URL,
 )
 from app.scanners.base import FindingData
 from tests.conftest import FakeDnsAnswer, FakeTxtRecord
@@ -903,3 +906,164 @@ class TestPhishtank:
         assert len(result.findings) == 1
         assert result.findings[0].severity == "high"
         assert "Spamhaus" in result.findings[0].title
+
+
+# ===================================================================
+# Google Safe Browsing (check 7.4) — end-to-end through
+# ReputationScanner.scan, HTTP mocked with respx
+# ===================================================================
+
+
+SAFE_BROWSING_KEY = "s3cr3t-google-key"
+
+
+class TestSafeBrowsing:
+    @pytest.fixture(autouse=True)
+    def google(self, monkeypatch):
+        """A keyed scan of a domain that every other check finds clean.
+
+        Yields the Safe Browsing route, which reports no match by default.
+        """
+        monkeypatch.setenv("GOOGLE_SAFE_BROWSING_API_KEY", SAFE_BROWSING_KEY)
+        monkeypatch.delenv("ABUSEIPDB_API_KEY", raising=False)
+        monkeypatch.delenv("PHISHTANK_API_KEY", raising=False)
+        unknown = socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        with (
+            respx.mock(assert_all_called=False) as router,
+            patch("app.scanners.reputation._resolve_ips", return_value=["192.0.2.1"]),
+            patch("app.scanners.reputation.socket.gethostbyname", side_effect=unknown),
+        ):
+            router.post(PHISHTANK_URL).mock(return_value=_phishtank_response(False))
+            route = router.get(SAFE_BROWSING_URL)
+            route.respond(json={"cacheDuration": "300s"})
+            yield route
+
+    async def test_match_yields_a_high_finding(self, scanner, google):
+        google.respond(json={
+            "threats": [{"url": "example.com/", "threatTypes": ["SOCIAL_ENGINEERING"]}],
+            "cacheDuration": "300s",
+        })
+
+        result = await scanner.scan("example.com")
+
+        [finding] = result.findings
+        assert result.score == 80
+        assert finding.severity == "high"
+        assert "Google Safe Browsing" in finding.title
+        assert "phishing" in finding.title
+        assert "example.com/" in finding.description
+        assert "Search Console" in (finding.remediation or "")
+        assert json.loads(finding.raw_data or "") == {
+            "matches": {"example.com/": ["SOCIAL_ENGINEERING"]}
+        }
+
+    async def test_finding_follows_the_warning_rules_of_google(self, scanner, google):
+        """Qualified wording, attribution, accuracy notice, one link per kind of threat."""
+        google.respond(json={"threats": [
+            {"url": "example.com/", "threatTypes": ["MALWARE", "UNWANTED_SOFTWARE"]},
+        ]})
+
+        [finding] = (await scanner.scan("example.com")).findings
+
+        assert "possibly" in finding.title
+        assert "suspected" in finding.description
+        assert (
+            "Advisory provided by Google: https://developers.google.com/safe-browsing/v4/advisory"
+            in finding.description
+        )
+        assert "cannot guarantee" in finding.description
+        assert "/security/malware" in finding.description
+        assert "unwanted-software-policy" in finding.description
+        assert "antiphishing.org" not in finding.description
+
+    async def test_matches_on_several_urls_are_grouped(self, scanner, google):
+        google.respond(json={"threats": [
+            {"url": "shop.example.com/", "threatTypes": ["MALWARE"]},
+            {"url": "example.com/", "threatTypes": ["MALWARE"]},
+        ]})
+
+        result = await scanner.scan("shop.example.com")
+
+        [finding] = result.findings
+        assert result.score == 80
+        assert "listed example.com/, shop.example.com/ as" in finding.description
+
+    async def test_no_match(self, scanner, google, caplog):
+        result = await scanner.scan("example.com")
+
+        assert google.called
+        assert (result.score, result.findings) == (100, [])
+        assert caplog.messages == []
+
+    @pytest.mark.parametrize("domain, urls", [
+        ("example.com", ["http://example.com/"]),
+        ("a.b.example.co.uk", ["http://a.b.example.co.uk/", "http://example.co.uk/"]),
+    ])
+    async def test_host_and_registrable_domain_are_submitted(
+        self, scanner, google, domain, urls
+    ):
+        await scanner.scan(domain)
+
+        request = google.calls.last.request
+        assert request.url.params.get_list("urls") == urls
+        assert request.url.params["alt"] == "json"
+        assert request.headers["X-Goog-Api-Key"] == SAFE_BROWSING_KEY
+        assert SAFE_BROWSING_KEY not in str(request.url)
+
+    @pytest.mark.parametrize("key", [None, "", " \n"])
+    async def test_without_key_nothing_is_sent(self, scanner, google, monkeypatch, caplog, key):
+        if key is None:
+            monkeypatch.delenv("GOOGLE_SAFE_BROWSING_API_KEY")
+        else:
+            monkeypatch.setenv("GOOGLE_SAFE_BROWSING_API_KEY", key)
+
+        with caplog.at_level(logging.DEBUG, logger="app.scanners.reputation"):
+            result = await scanner.scan("example.com")
+
+        assert not google.called
+        assert (result.score, result.findings) == (100, [])
+        [message] = [m for m in caplog.messages if "Safe Browsing" in m]
+        assert "GOOGLE_SAFE_BROWSING_API_KEY is not set" in message
+
+    @pytest.mark.parametrize("answer, cause", [
+        ({"side_effect": httpx.ConnectError("All connection attempts failed")}, "ConnectError"),
+        ({"side_effect": httpx.ReadTimeout("")}, "ReadTimeout"),
+        # What httpx raises for a key that cannot be sent: the message quotes it
+        ({"side_effect": httpx.LocalProtocolError(f"Illegal header value b'{SAFE_BROWSING_KEY}'")},
+         "LocalProtocolError"),
+        ({"return_value": httpx.Response(400)}, "HTTP 400"),
+        ({"return_value": httpx.Response(403)}, "HTTP 403"),
+        ({"return_value": httpx.Response(429)}, "HTTP 429"),
+        ({"return_value": httpx.Response(503)}, "HTTP 503"),
+        ({"return_value": httpx.Response(200, text="<html>maintenance</html>")}, "unreadable"),
+        ({"return_value": httpx.Response(200, content=b"\xff\xfe\xff")}, "unreadable"),
+        ({"return_value": httpx.Response(200, json=["threats"])}, "unreadable"),
+        ({"return_value": httpx.Response(200, json={"threats": "none"})}, "unreadable"),
+        ({"return_value": httpx.Response(200, json={"threats": ["example.com"]})}, "unreadable"),
+        ({"return_value": httpx.Response(200, json={"threats": [{"url": "example.com/"}]})},
+         "unreadable"),
+    ])
+    async def test_failure_is_logged_without_the_key_and_keeps_the_score(
+        self, scanner, google, caplog, answer, cause
+    ):
+        google.mock(**answer)
+
+        with caplog.at_level(logging.DEBUG):  # every logger, httpx included
+            result = await scanner.scan("example.com")
+
+        assert (result.score, result.findings) == (100, [])
+        [record] = [r for r in caplog.records if "Safe Browsing" in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert "example.com" in record.getMessage()
+        assert cause in record.getMessage()
+        assert SAFE_BROWSING_KEY not in caplog.text
+
+    async def test_unknown_threat_type_is_ignored_and_logged(self, scanner, google, caplog):
+        google.respond(json={"threats": [
+            {"url": "example.com/", "threatTypes": ["NEW_THREAT"]},
+        ]})
+
+        result = await scanner.scan("example.com")
+
+        assert (result.score, result.findings) == (100, [])
+        assert "unknown threat types for example.com, ignored: NEW_THREAT" in caplog.text

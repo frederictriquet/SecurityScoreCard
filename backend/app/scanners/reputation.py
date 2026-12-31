@@ -31,6 +31,28 @@ ABUSEIPDB_URL = "https://api.abuseipdb.com/api/v2/check"
 SPAMHAUS_ZEN = "zen.spamhaus.org"
 PHISHTANK_URL = "https://checkurl.phishtank.com/checkurl/"
 
+# https://developers.google.com/safe-browsing/reference/rest/v5/urls/search
+SAFE_BROWSING_URL = "https://safebrowsing.googleapis.com/v5/urls:search"
+# Threat type -> (label, page to learn more). Google requires a link to such a page.
+SAFE_BROWSING_THREATS = {
+    "MALWARE": (
+        "malware",
+        "https://developers.google.com/search/docs/monitor-debug/security/malware",
+    ),
+    "SOCIAL_ENGINEERING": (
+        "phishing or deceptive content",
+        "https://www.antiphishing.org",
+    ),
+    "UNWANTED_SOFTWARE": (
+        "unwanted software",
+        "https://www.google.com/about/company/unwanted-software-policy.html",
+    ),
+    "POTENTIALLY_HARMFUL_APPLICATION": (
+        "potentially harmful application",
+        "https://developers.google.com/android/play-protect/potentially-harmful-applications",
+    ),
+}
+
 # Team Cymru IP to ASN mapping, a free DNS service: https://www.team-cymru.com/ip-asn-mapping
 CYMRU_ZONE = "asn.cymru.com"
 # "<ASN> [<ASN>...] | <prefix> | <country> | <registry> | <date>", the country can be empty
@@ -78,11 +100,12 @@ class ReputationScanner(BaseScanner):
     async def scan(self, domain: str) -> ScanResult:
         findings: list[FindingData] = []
 
-        # SURBL/URIBL and PhishTank are domain-based and independent of the
-        # resolved IP, so run them up front regardless of whether the domain
-        # resolves to an IP.
+        # SURBL/URIBL, PhishTank and Safe Browsing are domain-based and
+        # independent of the resolved IP, so run them up front regardless of
+        # whether the domain resolves to an IP.
         await _check_surbl_uribl(domain, findings)
         await _check_phishtank(domain, findings)
+        await _check_safe_browsing(domain, findings)
 
         ips = _resolve_ips(domain)
         if not ips:
@@ -481,4 +504,122 @@ async def _check_phishtank(domain: str, findings: list[FindingData]) -> None:
             "clean it up, then request delisting on the phish detail page at "
             "https://phishtank.org."
         ),
+    ))
+
+
+def _parse_safe_browsing(payload: object) -> dict[str, list[str]]:
+    """Matched URLs with their threat types, from a ``urls:search`` response.
+
+    Google leaves ``threats`` out when nothing matches. Raises ValueError on any
+    other shape than the documented one.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("expected a JSON object")
+    threats = payload.get("threats", [])
+    if not isinstance(threats, list):
+        raise ValueError("expected a list of threats")
+    matches: dict[str, list[str]] = {}
+    for threat in threats:
+        if not isinstance(threat, dict):
+            raise ValueError("expected an object for each threat")
+        url, types = threat.get("url"), threat.get("threatTypes")
+        if (
+            not isinstance(url, str)
+            or not isinstance(types, list)
+            or not all(isinstance(t, str) for t in types)
+        ):
+            raise ValueError("expected a URL and its threat types for each threat")
+        matches.setdefault(url, []).extend(types)
+    return matches
+
+
+async def _check_safe_browsing(domain: str, findings: list[FindingData]) -> None:
+    """Check the host and its registrable domain against Google Safe Browsing [SPEC-7.4].
+
+    Requires GOOGLE_SAFE_BROWSING_API_KEY: without it, no request is sent. Any
+    failure is indeterminate: it is logged and never changes the score.
+    """
+    # Stripped because httpx quotes an illegal header value (stray newline)
+    # in its error message, which would expose the key.
+    api_key = os.getenv("GOOGLE_SAFE_BROWSING_API_KEY", "").strip()
+    if not api_key:
+        logger.debug(
+            "reputation: Safe Browsing check of %s skipped, "
+            "GOOGLE_SAFE_BROWSING_API_KEY is not set", domain,
+        )
+        return
+
+    # Google also checks the parent domains of a URL, but only to a limited depth.
+    hosts = dict.fromkeys([domain, _registrable_domain(domain)])
+    params = {
+        "urls": [f"http://{host}/" for host in hosts],
+        "alt": "json",  # the documented default is protobuf
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(
+                SAFE_BROWSING_URL,
+                params=params,
+                # In a header rather than in the URL, which httpx logs
+                headers={"X-Goog-Api-Key": api_key},
+            )
+    except (httpx.HTTPError, ValueError) as exc:
+        # Only the exception type is reported: its message may quote headers.
+        logger.warning(
+            "reputation: Safe Browsing check failed for %s: %s", domain, type(exc).__name__
+        )
+        return
+
+    if resp.status_code != 200:
+        # Rejected key, exhausted quota, server error...
+        logger.warning(
+            "reputation: Safe Browsing check failed for %s: HTTP %d", domain, resp.status_code
+        )
+        return
+
+    try:
+        matches = _parse_safe_browsing(resp.json())
+    except ValueError as exc:
+        logger.warning(
+            "reputation: Safe Browsing check failed for %s, unreadable response: %s",
+            domain, describe_error(exc),
+        )
+        return
+
+    # Google can add threat types at any time and asks clients to ignore unknown ones.
+    returned = {t for types in matches.values() for t in types}
+    unknown = sorted(returned - SAFE_BROWSING_THREATS.keys())
+    if unknown:
+        logger.warning(
+            "reputation: Safe Browsing returned unknown threat types for %s, ignored: %s",
+            domain, ", ".join(unknown),
+        )
+    known = [t for t in SAFE_BROWSING_THREATS if t in returned]
+    if not known:
+        return
+
+    urls = sorted(url for url, types in matches.items() if set(types) & set(known))
+    labels = ", ".join(SAFE_BROWSING_THREATS[t][0] for t in known)
+    links = ", ".join(SAFE_BROWSING_THREATS[t][1] for t in known)
+    # The qualified wording, the attribution, the links and the accuracy notice are
+    # required by Google: https://developers.google.com/safe-browsing/v4/usage-limits
+    findings.append(FindingData(
+        severity="high",
+        title=f"Domain possibly unsafe according to Google Safe Browsing ({labels})",
+        description=(
+            f"At the time of the scan, Google Safe Browsing listed {', '.join(urls)} as "
+            f"suspected of: {labels}. Browsers that use Safe Browsing may show a warning to "
+            f"visitors. Learn more: {links}. "
+            "Advisory provided by Google: https://developers.google.com/safe-browsing/v4/advisory. "
+            "Google cannot guarantee that its information is comprehensive and error-free: some "
+            "risky sites may not be identified, and some safe sites may be identified in error."
+        ),
+        remediation=(
+            "Check whether the site is compromised or hosts harmful content, and clean it up. "
+            "Then request a review in the Security issues report of Google Search Console "
+            "(https://search.google.com/search-console/security-issues). If phishing was "
+            "reported in error, tell Google at https://www.google.com/safebrowsing/report_error/."
+        ),
+        raw_data=json.dumps({"matches": matches}),
     ))
