@@ -92,6 +92,8 @@ scan_schedule.frequency        : daily | weekly
 scan_schedule.last_alert_status: sent | failed | not_configured (null until a scan deserves an alert)
 ```
 
+A scan is `failed` when it was interrupted, by a restart of the backend for example. A module is `failed` when its scanner crashed or when its scan was interrupted; a scan whose scanner crashed still ends `completed`.
+
 ## Score calculation
 
 ```

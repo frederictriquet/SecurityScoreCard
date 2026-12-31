@@ -11,12 +11,13 @@ import asyncio
 import logging
 from datetime import timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import database
 from app.alerts import find_alert, get_reference_scan
-from app.models import SCHEDULE_INTERVALS, Scan, ScanModule, ScanSchedule, now_utc
+from app.interrupted_scans import fail_unfinished_scans
+from app.models import SCHEDULE_INTERVALS, Scan, ScanSchedule, now_utc
 from app.scanners.orchestrator import run_scan
 from app.webhook import send_alert
 
@@ -34,30 +35,14 @@ def _describe(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-async def _fail_unfinished_scans(session: AsyncSession) -> None:
+async def _fail_unfinished_scheduled_scans(session: AsyncSession) -> None:
     """Mark as failed the scheduled scans that nothing is running any more.
 
     Must only be called between two runs: this loop is the only one to run
     scheduled scans, so any that is unfinished at that point was interrupted.
     """
-    unfinished = ("pending", "running")
-    result = await session.execute(
-        select(Scan.id, Scan.domain).where(
-            Scan.scheduled, Scan.status.in_(unfinished)
-        )
-    )
-    for scan_id, domain in result.all():
+    for scan_id, domain in await fail_unfinished_scans(session, Scan.scheduled.is_(True)):
         logger.warning("Scheduled scan %s of %s did not finish", scan_id, domain)
-        await session.execute(
-            update(ScanModule)
-            .where(ScanModule.scan_id == scan_id, ScanModule.status.in_(unfinished))
-            .values(status="failed")
-        )
-        await session.execute(
-            update(Scan)
-            .where(Scan.id == scan_id)
-            .values(status="failed", completed_at=now_utc())
-        )
 
 
 async def _run_schedule(schedule: ScanSchedule) -> None:
@@ -80,7 +65,7 @@ async def _run_schedule(schedule: ScanSchedule) -> None:
 
     async with database.AsyncSessionLocal() as session:
         if error is not None:
-            await _fail_unfinished_scans(session)
+            await _fail_unfinished_scheduled_scans(session)
         # The schedule and the scan can both be deleted, and the frequency
         # changed, while the scan runs: read them again.
         current = await session.get(ScanSchedule, schedule.id)
@@ -146,7 +131,7 @@ async def _purge_old_scans() -> None:
 async def run_due_schedules() -> None:
     """Run every schedule whose deadline has passed, the most overdue first."""
     async with database.AsyncSessionLocal() as session:
-        await _fail_unfinished_scans(session)
+        await _fail_unfinished_scheduled_scans(session)
         await session.commit()
 
     while True:

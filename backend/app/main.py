@@ -6,8 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
-from app import scheduler
+from app import database, scheduler
 from app.database import init_db
+from app.interrupted_scans import fail_unfinished_scans
 from app.limiter import limiter
 from app.routers import scans, schedules
 
@@ -17,10 +18,26 @@ from app.routers import scans, schedules
 # one that stores the scanner logs: they would vanish from the container output.
 logging.basicConfig()
 
+logger = logging.getLogger(__name__)
+
+
+async def _close_interrupted_scans() -> None:
+    """Fail the scans that the previous shutdown interrupted.
+
+    Must run before anything can start a scan: until then, an unfinished scan is
+    one that nothing is running any more.
+    """
+    async with database.AsyncSessionLocal() as session:
+        scans = await fail_unfinished_scans(session)
+        await session.commit()
+    if scans:
+        logger.warning("Marked %d interrupted scan(s) as failed", len(scans))
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await _close_interrupted_scans()
     scheduler_task = asyncio.create_task(scheduler.run_forever())
     try:
         yield

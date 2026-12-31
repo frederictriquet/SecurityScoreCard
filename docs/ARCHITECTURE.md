@@ -75,10 +75,18 @@
 A single asyncio task, started and stopped by the FastAPI lifespan. Every minute it runs the schedules whose `next_run_at` has passed, one domain at a time.
 
 - `next_run_at` moves forward only once the scan is over, to the start of the run plus the interval. A restart loses no deadline, and several missed deadlines yield a single run.
-- A scheduled scan still `pending` or `running` when a pass begins was interrupted: it becomes `failed`, and its domain, still due, is scanned again.
+- A scheduled scan still `pending` or `running` when a pass begins was interrupted: it becomes `failed` as described in [Interrupted scans](#interrupted-scans-interrupted_scanspy), and its domain, still due, is scanned again.
 - A run that fails is logged and stored in `last_run_error`; the next runs still take place. A failure of the loop itself is logged and exposed as `scheduler_error` on every schedule until a pass succeeds.
 - Scheduled scans older than 90 days are deleted, except the last one of each schedule and the one the next run will be compared with. Scans launched or re-run by a user are kept.
 - The backend must run as a single process: each process would start its own loop and scan every domain again.
+
+### Interrupted scans (`interrupted_scans.py`)
+
+A scan runs in the backend process and does not survive it. At startup, before the scheduler starts and before any request is served, every scan still `pending` or `running` becomes `failed`, along with its unfinished modules, and a warning gives their number.
+
+- Each module stopped gets an `info` finding, "Scan interrupted", and no score. The modules already completed keep their results. The scan itself has no score.
+- A failed scan can be re-run in place, and is never the default reference of `GET /api/scans/{id}/diff`.
+- This too requires a single backend process: a second one would fail the scans the first one is running.
 
 ### Alert decision (`alerts.py`)
 
