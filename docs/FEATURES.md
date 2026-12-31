@@ -141,7 +141,7 @@ Goal: the most exhaustive scan possible of the public surface of a domain, witho
 |---|-------|----------|--------|-------|
 | 8.1 | Certificate Transparency (crt.sh) | medium | [x] | |
 | 8.2 | Takeover detection | high | [x] | Dangling CNAME heuristics |
-| 8.3 | Subdomains with exposed services | medium | [ ] | For each subdomain found, check port 80/443 |
+| 8.3 | Subdomains with exposed services | medium | [x] | Ports 80 and 443 of up to 30 subdomains. Finding if a page (2xx) or a password prompt (401) is served over HTTP without a redirect to HTTPS. Port closed or timeout → never a finding |
 | 8.4 | Exposed internal subdomains | medium | [ ] | Detect `staging.`, `dev.`, `test.`, `internal.` |
 
 ---

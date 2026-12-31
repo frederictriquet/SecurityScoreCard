@@ -89,13 +89,30 @@ Steps:
 - Lists all subdomains found in the CT logs
 - Checks whether some subdomains point to abandoned services (dangling DNS)
 - Findings = subdomains with a CNAME to nonexistent services (potential subdomain takeover)
+- Requests ports 80 and 443 of the subdomains to find those served over unencrypted HTTP (check 8.3)
+
+Both checks probe the same subdomains: the first 30 in alphabetical order.
+
+**Plain HTTP check**: a single medium finding lists all the subdomains concerned. The result depends on the answer on port 80, after the redirects that stay in HTTP:
+
+| Answer over HTTP | Result |
+|------------------|--------|
+| Page (2xx) or password prompt (401) | Listed in the finding |
+| Redirect to HTTPS (not followed) | Nothing |
+| 403, 404, 5xx, any other status | Nothing |
+| Port closed, unknown host, internal address | Nothing, logged at debug level |
+| Timeout or other network error | Nothing, reported in a warning |
+
+The finding also tells whether HTTPS is available on each listed subdomain. It is not when port 443 does not answer, when its certificate is invalid, or when it redirects to HTTP. HTTPS alone never yields a finding.
+
+Up to 10 requests run at the same time, each limited to 10 seconds with its redirects. Response bodies are not read.
 
 **Internal addresses**: requests to subdomains go through `_get_public`, which any new check that contacts a subdomain must use.
 
 - The host is resolved (IPv4 and IPv6) and not contacted if at least one address is private, loopback, link-local, reserved, multicast, unspecified, in `100.64.0.0/10`, or an IPv6 address mapping such an IPv4 address
 - Redirects are followed manually, at most 10, and each host is checked in the same way
 - The connection goes to the checked address, with the host name in the `Host` header and the TLS SNI, so that a second DNS lookup cannot lead elsewhere
-- A subdomain skipped for this reason, or without an address, is logged at debug level only; any other failed probe is reported in a warning. None of them yields a finding
+- A subdomain skipped for this reason, or without an address, is logged at debug level only; any other failed probe is reported in a warning, except a closed port 80 in the plain HTTP check. None of them yields a finding
 
 ---
 

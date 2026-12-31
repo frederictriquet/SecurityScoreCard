@@ -419,7 +419,7 @@ class TestReputation:
 
 
 class TestSubdomains:
-    async def test_takeover_probes(self, monkeypatch):
+    async def test_unresolved_subdomains(self, monkeypatch):
         """Through the real HTTP stack, whose errors wrap the one of the name lookup."""
         def lookup(host, *args, **kwargs):
             raise NOT_FOUND if host in ("old.example.com", b"old.example.com") else TEMPORARY_FAILURE
@@ -434,8 +434,9 @@ class TestSubdomains:
 
         assert (score, len(findings)) == (100, 1)
         assert logs == [
-            "subdomains: takeover check incomplete: 1 of 2 probes failed (www.example.com), "
+            f"subdomains: {check} check incomplete: 1 of 2 probes failed (www.example.com), "
             "last error: [Errno -3] Temporary failure in name resolution"
+            for check in ("takeover", "plain HTTP")
         ]
 
     @pytest.mark.parametrize("response, logs", [

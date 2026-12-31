@@ -1,6 +1,7 @@
-"""Tests for app.scanners.subdomains — SubdomainsScanner, crt.sh, takeover."""
+"""Tests for app.scanners.subdomains — SubdomainsScanner, crt.sh, takeover, plain HTTP."""
 
 import asyncio
+import json
 import socket
 import ssl
 import threading
@@ -17,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from app.scanners.subdomains import (
+    EXPOSURE_CONCURRENCY,
     MAX_REDIRECTS,
     SubdomainsScanner,
     _check_takeover,
@@ -25,7 +27,7 @@ from app.scanners.subdomains import (
     _probe_client,
     TAKEOVER_SIGNATURES,
 )
-from app.scanners.base import FindingData
+from app.scanners.base import FindingData, is_connection_refused
 
 
 @pytest.fixture
@@ -167,6 +169,7 @@ OTHER_PUBLIC = "185.199.108.153"
 def web():
     """Serve the given responses by host name and record the requests sent.
 
+    A key can also be limited to a scheme: ``http://host`` or ``https://host``.
     A request is recorded as (address contacted, URL with the host name).
     """
     with respx.mock(assert_all_called=False) as router:
@@ -177,7 +180,8 @@ def web():
                 host = request.headers["Host"]
                 assert request.extensions["sni_hostname"] == host
                 sent.append((request.url.host, str(request.url.copy_with(host=host))))
-                response = responses[host]
+                origin = f"{request.url.scheme}://{host}"
+                response = responses[origin if origin in responses else host]
                 if isinstance(response, Exception):
                     raise response
                 return response
@@ -272,10 +276,10 @@ INTERNAL = [
 ]
 
 
-async def _scan(subdomain: str) -> list[FindingData]:
-    """Scan example.com, whose certificate logs only contain the given subdomain."""
+async def _scan(*subdomains: str) -> list[FindingData]:
+    """Scan example.com, whose certificate logs only contain the given subdomains."""
     with patch(
-        "app.scanners.subdomains._fetch_subdomains", AsyncMock(return_value={subdomain})
+        "app.scanners.subdomains._fetch_subdomains", AsyncMock(return_value=set(subdomains))
     ):
         result = await SubdomainsScanner().scan("example.com")
     return [f for f in result.findings if f.severity != "info"]
@@ -310,7 +314,7 @@ class TestInternalAddresses:
         })
 
         assert await _scan("www.example.com") == []
-        assert sent == [(PUBLIC, "https://www.example.com/")]
+        assert {contacted for contacted, _ in sent} == {PUBLIC}
 
     @pytest.mark.parametrize("location", [
         "http://127.0.0.1:8000/api/scans", "http://[::1]/", "http://[::ffff:127.0.0.1]/",
@@ -321,7 +325,7 @@ class TestInternalAddresses:
         sent = web({"www.example.com": _redirect(location)})
 
         assert await _scan("www.example.com") == []
-        assert sent == [(PUBLIC, "https://www.example.com/")]
+        assert {contacted for contacted, _ in sent} == {PUBLIC}
 
     @pytest.mark.parametrize("address", ["2606:4700::1", f"::ffff:{PUBLIC}"])
     async def test_public_ipv6_is_contacted(self, fake_dns, web, address):
@@ -329,16 +333,16 @@ class TestInternalAddresses:
         sent = web({"gone.github.io": httpx.Response(404)})
 
         assert len(await _scan("gone.github.io")) == 1
-        assert len(sent) == 1
+        assert sent
 
     async def test_single_lookup_per_request(self, fake_dns, web):
         """A second lookup could return an internal address (DNS rebinding)."""
         lookups = fake_dns({"www.example.com": [PUBLIC]})
-        web({"www.example.com": httpx.Response(200)})
+        sent = web({"www.example.com": httpx.Response(200)})
 
         await _scan("www.example.com")
 
-        assert lookups == ["www.example.com"]
+        assert lookups == ["www.example.com"] * len(sent)
 
 
 class TestProbeErrors:
@@ -355,7 +359,7 @@ class TestProbeErrors:
         sent = web({"www.example.com": _redirect(location)})
 
         assert await _scan("www.example.com") == []
-        assert 1 <= len(sent) <= MAX_REDIRECTS + 1
+        assert all(sent.count(request) <= 2 * (MAX_REDIRECTS + 1) for request in sent)
         assert "1 of 1 probes failed (www.example.com)" in caplog.text
 
     async def test_slow_lookup(self, monkeypatch, web, caplog):
@@ -375,10 +379,121 @@ class TestProbeErrors:
     async def test_next_address_when_the_first_is_unreachable(self, fake_dns):
         fake_dns({"gone.github.io": ["2606:4700::1", PUBLIC]})
         with respx.mock:
-            respx.get("https://[2606:4700::1]/").mock(side_effect=httpx.ConnectError("no IPv6"))
-            respx.get(f"https://{PUBLIC}/").mock(return_value=httpx.Response(404))
+            respx.route(host="2606:4700::1").mock(side_effect=httpx.ConnectError("no IPv6"))
+            respx.route(host=PUBLIC).mock(return_value=httpx.Response(404))
 
             assert len(await _scan("gone.github.io")) == 1
+
+
+class TestPlainHttp:
+    """[8.3] Subdomains that serve content over HTTP without forcing HTTPS."""
+
+    async def test_redirects_within_http_are_followed(self, fake_dns, web):
+        fake_dns({"www.example.com": [PUBLIC], "login.example.com": [OTHER_PUBLIC]})
+        web({
+            "http://www.example.com": _redirect("http://login.example.com/start"),
+            "http://login.example.com": httpx.Response(401),
+            "https://www.example.com": httpx.Response(200),
+        })
+
+        [finding] = await _scan("www.example.com")
+
+        assert finding.severity == "medium"
+        assert "www.example.com (password prompt, HTTPS available)" in finding.description
+        assert json.loads(finding.raw_data) == {"plain_http_subdomains": [{
+            "host": "www.example.com",
+            "status": 401,
+            "url": "http://login.example.com/start",
+            "https_available": True,
+        }]}
+
+    async def test_redirect_to_https_ends_the_probe(self, fake_dns, web):
+        """Even if the HTTPS site leads back to a page in HTTP."""
+        fake_dns({"www.example.com": [PUBLIC], "old.example.com": [OTHER_PUBLIC]})
+        sent = web({
+            "http://www.example.com": _redirect("https://www.example.com/"),
+            "https://www.example.com": _redirect("http://old.example.com/"),
+            "http://old.example.com": httpx.Response(200),
+        })
+
+        assert await _scan("www.example.com") == []
+        assert [url for _, url in sent].count("http://www.example.com/") == 1
+
+    @pytest.mark.parametrize("secure", [
+        _redirect("http://www.example.com/"),
+        httpx.ConnectError("certificate verify failed"),
+        httpx.ConnectTimeout(""),
+    ], ids=["back-to-http", "invalid-certificate", "timeout"])
+    async def test_https_not_available(self, fake_dns, web, secure):
+        fake_dns({"www.example.com": [PUBLIC]})
+        web({
+            "http://www.example.com": httpx.Response(200),
+            "https://www.example.com": secure,
+        })
+
+        [finding] = await _scan("www.example.com")
+
+        assert "www.example.com (page, HTTPS not available)" in finding.description
+
+    async def test_https_answer_counts_whatever_its_redirect_leads_to(self, fake_dns, web):
+        fake_dns({"www.example.com": [PUBLIC], "intranet.example.com": ["10.0.0.1"]})
+        web({
+            "http://www.example.com": httpx.Response(200),
+            "https://www.example.com": _redirect("https://intranet.example.com/"),
+        })
+
+        [finding] = await _scan("www.example.com")
+
+        assert "www.example.com (page, HTTPS available)" in finding.description
+
+    async def test_https_alone_is_not_a_finding(self, fake_dns, web, caplog):
+        fake_dns({"www.example.com": [PUBLIC]})
+        web({
+            "http://www.example.com": ConnectionRefusedError(),
+            "https://www.example.com": httpx.Response(200),
+        })
+
+        assert await _scan("www.example.com") == []
+        assert caplog.text == ""  # a closed port is an answer
+
+    async def test_filtered_port_is_logged(self, fake_dns, web, caplog):
+        fake_dns({"www.example.com": [PUBLIC]})
+        web({
+            "http://www.example.com": httpx.ConnectTimeout("timed out"),
+            "https://www.example.com": httpx.Response(200),
+        })
+
+        assert await _scan("www.example.com") == []
+        assert (
+            "plain HTTP check incomplete: 1 of 1 probes failed (www.example.com)" in caplog.text
+        )
+
+    async def test_probes_are_concurrent_bounded_and_limited_in_time(
+        self, fake_dns, monkeypatch, caplog
+    ):
+        """Servers that never answer."""
+        monkeypatch.setattr("app.scanners.subdomains.EXPOSURE_TIMEOUT", 0.05)
+        monkeypatch.setattr("app.scanners.subdomains._check_takeover", AsyncMock())
+        subs = {f"sub{i}.example.com" for i in range(20)}
+        fake_dns({sub: [PUBLIC] for sub in subs})
+        active, peak = 0, 0
+
+        async def hang(request):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(30)
+            finally:
+                active -= 1
+
+        with respx.mock:
+            respx.route().mock(side_effect=hang)
+            async with asyncio.timeout(10):
+                assert await _scan(*subs) == []
+
+        assert peak == EXPOSURE_CONCURRENCY
+        assert "20 of 20 probes failed" in caplog.text
 
 
 class TestPinnedConnection:
@@ -406,6 +521,19 @@ class TestPinnedConnection:
             response, _ = await _get_public(client, f"http://radio.example.com:{port}/")
 
         assert response.status_code == 200
+
+    async def test_closed_port_is_recognized(self, fake_dns, monkeypatch):
+        """Through the real HTTP stack, which wraps the system error."""
+        monkeypatch.setattr("app.scanners.subdomains._is_public", lambda address: True)
+        fake_dns({"www.example.com": ["127.0.0.1"]})
+        with socket.socket() as sock:  # bound but not listening
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            async with _probe_client() as client:
+                with pytest.raises(httpx.ConnectError) as caught:
+                    await _get_public(client, f"http://www.example.com:{port}/")
+
+        assert is_connection_refused(caught.value)
 
     async def test_each_host_gets_its_own_tls_session(self, fake_dns, monkeypatch, tmp_path):
         """Through real TLS connections, to two hosts that share an address.
@@ -495,6 +623,7 @@ class TestSubdomainsFullScan:
         with (
             patch("app.scanners.subdomains._fetch_subdomains", new_callable=AsyncMock) as mock_fetch,
             patch("app.scanners.subdomains._check_takeover", new_callable=AsyncMock),
+            patch("app.scanners.subdomains._check_plain_http", new_callable=AsyncMock),
         ):
             mock_fetch.return_value = {"www.example.com", "api.example.com"}
             result = await scanner.scan("example.com")
@@ -506,6 +635,7 @@ class TestSubdomainsFullScan:
         with (
             patch("app.scanners.subdomains._fetch_subdomains", new_callable=AsyncMock) as mock_fetch,
             patch("app.scanners.subdomains._check_takeover", new_callable=AsyncMock),
+            patch("app.scanners.subdomains._check_plain_http", new_callable=AsyncMock),
         ):
             subs = {f"sub{i}.example.com" for i in range(25)}
             mock_fetch.return_value = subs

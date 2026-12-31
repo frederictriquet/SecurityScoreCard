@@ -14,7 +14,7 @@ No vulnerability is exploited, but some checks contact the target directly: see 
 | **Cookies** | Secure, HttpOnly, SameSite, `__Secure-`/`__Host-` prefixes, Max-Age, Domain scope | `httpx` |
 | **Web Content** | SRI, mixed content, insecure forms, CORS, dangerous HTTP methods, HTML comments, exposed files (.git, .env, backups…), robots.txt, error pages, leaky headers, technology detection (CMS, frameworks) | `httpx`, HTML parser, regexes |
 | **Reputation** | IP: AbuseIPDB, or Spamhaus DNSBL without an API key. Domain: SURBL, URIBL, PhishTank | API / DNS |
-| **Subdomains** | Certificate Transparency (crt.sh), takeover detection | HTTPS / DNS |
+| **Subdomains** | Certificate Transparency (crt.sh), takeover detection, subdomains served over HTTP without a redirect to HTTPS | HTTP / HTTPS / DNS |
 | **Leaks (HIBP)** | Data breaches containing email addresses of the domain (needs an API key) | HaveIBeenPwned API |
 | **Ports & WHOIS** | Top 100 ports, dangerous port detection, service identification, WHOIS age/registrar | `nmap`, `python-whois` |
 
@@ -78,6 +78,7 @@ The same operations are available through the API: see [`/api/schedules`](docs/D
 ## Before You Scan
 
 - **Authorization**: `nmap`, `testssl.sh`, the zone transfer attempt (AXFR) and, when enabled, the open relay test contact the target directly. Only scan domains you are authorized to test.
+- **Subdomains**: a scan also sends HTTP and HTTPS requests (ports 80 and 443) to up to 30 subdomains found in the certificate logs, and follows their redirects. Some of them can be hosted by third parties. Make sure that your authorization covers them.
 - **Open relay test**: disabled by default, enabled for every scan with `OPEN_RELAY_CHECK=true`. It asks up to 3 mail servers (MX) of the domain to accept a recipient at `example.com`, an external domain, and disconnects before the `DATA` command: no message is sent. The mail server can log the attempt as abuse and block the IP address of the scanner.
 - **Access control**: the application has no authentication and serves plain HTTP. Keep it local or put it behind a protected access.
 - **Rate limit**: 5 scan requests per minute per client IP address. In-place re-runs are counted separately for each scan, and the creation of schedules has its own quota of 5 per minute. Clients that reach nginx from the same address share the quota: this happens behind another reverse proxy, or with the NAT of Docker Desktop or Rancher Desktop.
@@ -91,7 +92,7 @@ The same operations are available through the API: see [`/api/schedules`](docs/D
 - **Open relay, possible false positives**: the test stops before `DATA`, so a finding means that the server accepted the external recipient, not that it would deliver the message. A server can still reject the message after `DATA`. A server that trusts the network of the scanner can also accept the recipient without being open to everyone.
 - **Open relay, possible false negatives**: sender and recipient are both at `example.com`, whose DNS declares that it neither sends mail (SPF `-all`) nor receives it (null MX). A server that checks these records can refuse the test and still relay to other domains.
 - **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
-- **Subdomain takeover**: at most 30 subdomains are probed per scan. A subdomain is not contacted if one of its addresses is not public (private, loopback, link-local...), so that a scan cannot reach the internal network of the scanner. The same rule applies to each redirect. Skipped subdomains give no finding and no warning.
+- **Subdomain probes**: the takeover and plain HTTP checks cover at most 30 subdomains, the first in alphabetical order. The others are not checked, and nothing in the results says so. A subdomain is not contacted if one of its addresses is not public (private, loopback, link-local...), so that a scan cannot reach the internal network of the scanner. The same rule applies to each redirect. Skipped subdomains give no finding and no warning.
 - **Scheduled scans, server down**: a server that no longer responds while its DNS still answers does not always lower the score, so it may not trigger an alert. Do not rely on the alerts to monitor availability.
 
 ## Stack
@@ -207,7 +208,7 @@ backend/
       tls.py           18 TLS/SSL checks
       headers.py       Headers, cookies, web content, exposed files
       reputation.py    AbuseIPDB / Spamhaus
-      subdomains.py    crt.sh, takeover detection
+      subdomains.py    crt.sh, takeover detection, plain HTTP
       leaks.py         HaveIBeenPwned
       ports.py         nmap port scan + WHOIS
 frontend/

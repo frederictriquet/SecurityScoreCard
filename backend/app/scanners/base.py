@@ -1,7 +1,7 @@
 import logging
 import socket
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 
 
@@ -62,18 +62,26 @@ def describe_error(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
-def is_unknown_host(exc: BaseException | None) -> bool:
-    """Whether a network error means that the host has no address.
-
-    HTTP clients wrap the original error, hence the walk through the causes.
-    """
+def _causes(exc: BaseException | None) -> Iterator[BaseException]:
+    """An error, then its successive causes: HTTP clients wrap the original error."""
     seen: set[int] = set()  # causes can form a loop
     while exc is not None and id(exc) not in seen:
-        if isinstance(exc, socket.gaierror):
-            return exc.errno in (socket.EAI_NONAME, socket.EAI_NODATA)
+        yield exc
         seen.add(id(exc))
         exc = exc.__cause__ or exc.__context__
+
+
+def is_unknown_host(exc: BaseException | None) -> bool:
+    """Whether a network error means that the host has no address."""
+    for cause in _causes(exc):
+        if isinstance(cause, socket.gaierror):
+            return cause.errno in (socket.EAI_NONAME, socket.EAI_NODATA)
     return False
+
+
+def is_connection_refused(exc: BaseException | None) -> bool:
+    """Whether a network error means that the port is closed."""
+    return any(isinstance(cause, ConnectionRefusedError) for cause in _causes(exc))
 
 
 def log_failed_probes(

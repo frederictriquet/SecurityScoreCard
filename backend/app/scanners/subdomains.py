@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import json
 import logging
 import socket
 
@@ -10,6 +11,7 @@ from app.scanners.base import (
     FindingData,
     ScanResult,
     describe_error,
+    is_connection_refused,
     is_unknown_host,
     log_failed_probes,
 )
@@ -21,6 +23,13 @@ CRT_SH_URL = "https://crt.sh/"
 PROBE_TIMEOUT = 5  # seconds, for the name lookup and for each network operation
 MAX_REDIRECTS = 10
 MAX_PROBED_SUBDOMAINS = 30
+
+# The exposure check sends two requests per subdomain.
+EXPOSURE_CONCURRENCY = 10
+EXPOSURE_TIMEOUT = 10  # seconds, for one probe with all its redirects
+
+# ValueError includes UnicodeError, raised for names that cannot be encoded.
+PROBE_ERRORS = (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL)
 
 # Common services that an abandoned CNAME may point to
 TAKEOVER_SIGNATURES = [
@@ -63,6 +72,7 @@ class SubdomainsScanner(BaseScanner):
         ))
 
         await _check_takeover(subdomains, findings)
+        await _check_plain_http(subdomains, findings)
 
         return ScanResult.from_findings(findings)
 
@@ -152,12 +162,13 @@ def _probe_client() -> httpx.AsyncClient:
 
 
 async def _get_public(
-    client: httpx.AsyncClient, url: str
+    client: httpx.AsyncClient, url: str, *, stop_at_https: bool = False
 ) -> tuple[httpx.Response, httpx.URL] | None:
     """GET a URL and follow its redirects, contacting public addresses only.
 
-    Returns the last response and its URL (``response.url`` holds the IP address instead of
-    the host name), or None if the URL or a redirect leads to an internal address.
+    Returns the last response, without its body, and its URL (``response.url`` holds the IP
+    address instead of the host name), or None if the URL or a redirect leads to an internal
+    address. With ``stop_at_https``, a redirect to HTTPS is returned instead of followed.
     """
     current = httpx.URL(url)
     for _ in range(MAX_REDIRECTS + 1):
@@ -169,7 +180,10 @@ async def _get_public(
         response = await _get_pinned(client, current, addresses)
         if not response.has_redirect_location:
             return response, current
-        current = current.join(response.headers["Location"])
+        target = current.join(response.headers["Location"])
+        if stop_at_https and target.scheme == "https":
+            return response, current
+        current = target
     raise httpx.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects")
 
 
@@ -195,7 +209,7 @@ async def _get_pinned(
             await response.aclose()
             return response
         except httpx.ConnectError as exc:  # e.g. IPv6 address without IPv6 connectivity
-            error = exc
+            error = error or exc  # the system puts the preferred address first
     raise error or httpx.ConnectError(f"no address for {url.host}")
 
 
@@ -229,11 +243,81 @@ async def _check_takeover(subdomains: set[str], findings: list) -> None:
                         description=f"The subdomain responds with a 404 from a third-party service ({matched}).",
                         remediation=f"Remove the CNAME for {sub} or claim the resource on the service.",
                     ))
-            # ValueError includes UnicodeError, raised for names that cannot be encoded.
-            except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL) as exc:
+            except PROBE_ERRORS as exc:
                 if is_unknown_host(exc):
                     # Expected: the certificate logs keep the names of deleted hosts.
                     logger.debug("subdomains: %s has no address", sub)
                     continue
                 failures[sub] = exc
     log_failed_probes(logger, "subdomains: takeover check", failures, len(probed))
+
+
+async def _check_plain_http(subdomains: set[str], findings: list[FindingData]) -> None:
+    """[8.3] Report the subdomains that serve content over HTTP without forcing HTTPS.
+
+    Only a page (2xx) or a password prompt (401) counts, possibly after redirects that stay
+    in HTTP. The answer on port 443 completes the description, it is not a finding by itself.
+    """
+    probed = _select_probed(subdomains)
+    slots = asyncio.Semaphore(EXPOSURE_CONCURRENCY)
+
+    async def probe(url: str) -> tuple[httpx.Response, httpx.URL] | BaseException | None:
+        async with slots:
+            try:
+                return await asyncio.wait_for(
+                    _get_public(client, url, stop_at_https=True), EXPOSURE_TIMEOUT
+                )
+            except PROBE_ERRORS as exc:
+                logger.debug("subdomains: no answer from %s: %s", url, describe_error(exc))
+                return exc
+
+    async with _probe_client() as client:
+        results = await asyncio.gather(
+            *(probe(f"{scheme}://{sub}") for sub in probed for scheme in ("http", "https"))
+        )
+
+    exposed: list[dict] = []
+    failures: dict[str, BaseException | str] = {}
+    for sub, plain, secure in zip(probed, results[::2], results[1::2]):
+        if isinstance(plain, BaseException):
+            # A deleted host or a closed port is an answer, not a failure of the check.
+            if not (is_unknown_host(plain) or is_connection_refused(plain)):
+                failures[sub] = plain
+            continue
+        if plain is None:
+            continue
+        response, url = plain
+        if not (response.is_success or response.status_code == 401):
+            continue
+        exposed.append({
+            "host": sub,
+            "status": response.status_code,
+            "url": str(url),
+            # A site that sends its HTTPS visitors back to HTTP does not offer HTTPS.
+            "https_available": isinstance(secure, tuple) and secure[1].scheme == "https",
+        })
+    log_failed_probes(logger, "subdomains: plain HTTP check", failures, len(probed))
+
+    if not exposed:
+        return
+    details = ", ".join(
+        "{} ({}, HTTPS {})".format(
+            item["host"],
+            "password prompt" if item["status"] == 401 else "page",
+            "available" if item["https_available"] else "not available",
+        )
+        for item in exposed
+    )
+    findings.append(FindingData(
+        severity="medium",
+        title="Subdomains served over unencrypted HTTP",
+        description=(
+            "These subdomains answer over HTTP without redirecting to HTTPS, so the pages and "
+            f"passwords exchanged can be read or modified in transit: {details}."
+        ),
+        remediation=(
+            "Redirect all HTTP requests to HTTPS on these subdomains, after setting up a valid "
+            "certificate where HTTPS is not available. Shut down the services no longer used."
+        ),
+        raw_data=json.dumps({"plain_http_subdomains": exposed}),
+    ))

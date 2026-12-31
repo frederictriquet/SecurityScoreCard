@@ -2,7 +2,7 @@
 
 ## Project
 
-Security audit tool for the public surface of a web domain. Scans → A-F score with detailed findings. No vulnerability is exploited, but some checks contact the target directly (`nmap`, `testssl.sh`, AXFR attempt, opt-in SMTP open relay test).
+Security audit tool for the public surface of a web domain. Scans → A-F score with detailed findings. No vulnerability is exploited, but some checks contact the target directly (`nmap`, `testssl.sh`, AXFR attempt, HTTP requests to its subdomains, opt-in SMTP open relay test).
 
 ## Architecture
 
@@ -23,7 +23,7 @@ backend/          → FastAPI + SQLAlchemy async + aiosqlite (Python 3.12)
       tls.py          → Certificate, TLS versions, ciphers, key, signature
       headers.py      → HTTP headers, cookies, SRI, mixed content, CORS, exposed files
       reputation.py   → AbuseIPDB / Spamhaus
-      subdomains.py   → crt.sh, takeover detection
+      subdomains.py   → crt.sh, takeover detection, subdomains served over plain HTTP
       leaks.py        → HaveIBeenPwned
 frontend/         → SvelteKit 3 / Svelte 5 (static build via adapter-static) + nginx
 docker-compose.yml → 2 services: backend + frontend (port 80)

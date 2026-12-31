@@ -154,14 +154,17 @@ class TestMassiveSubdomains:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=huge_result)
             )
-            # The takeover check probes 30 subdomains
-            probes = respx.get("https://93.184.216.34/").mock(
+            plain = respx.get("http://93.184.216.34/").mock(
+                return_value=httpx.Response(301, headers={"Location": "https://example.com/"})
+            )
+            secure = respx.get("https://93.184.216.34/").mock(
                 return_value=httpx.Response(200, text="OK")
             )
 
             result = await scanner.scan("example.com")
 
-        assert probes.call_count == 30
+        # Two checks probe HTTPS, each on 30 subdomains.
+        assert (plain.call_count, secure.call_count) == (30, 60)
 
         # Info finding with the total count
         info = [f for f in result.findings if "5000" in f.title or "subdomain" in f.title]

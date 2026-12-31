@@ -826,6 +826,149 @@ class TestOpenRelayIntegration:
 
 
 # ===================================================================
+# Subdomains served over plain HTTP
+# ===================================================================
+
+
+class TestPlainHttpSubdomainsIntegration:
+    """Check 8.3, from the API request to the API response.
+
+    crt.sh, the name lookups and the web servers of the subdomains are simulated.
+    """
+
+    ADDRESS = "93.184.216.34"
+    TITLE = "Subdomains served over unencrypted HTTP"
+
+    async def _subdomains_module(self, client, fake_dns, sites, addresses=None):
+        """Scan a domain with the given subdomains: ``{name: (HTTP answer, HTTPS answer)}``.
+
+        Returns the module and the set of the subdomain URLs requested.
+        """
+        from app.scanners.orchestrator import run_scan
+
+        hosts = {f"{name}.exposed-test.com": answers for name, answers in sites.items()}
+        fake_dns({host: [self.ADDRESS] for host in hosts} | (addresses or {}))
+        requested = set()
+
+        def answer(request):
+            host = request.headers["Host"]
+            requested.add(f"{request.url.scheme}://{host}")
+            response = hosts[host][request.url.scheme == "https"]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        rep_patches = _reputation_patches()
+        with (
+            patch("app.scanners.dns.dns.asyncresolver.Resolver", return_value=_dns_mock()),
+            patch("app.scanners.tls._get_cert_info", new_callable=AsyncMock, return_value=_ssl_mock_context()),
+            patch("app.scanners.testssl_runner.is_available", return_value=False),
+            rep_patches["resolve_ips"],
+            rep_patches["spamhaus"],
+            rep_patches["env_key"],
+            patch("app.scanners.ports.is_available", return_value=False),
+            patch("app.scanners.ports._check_whois", new_callable=AsyncMock),
+            respx.mock(assert_all_called=False) as router,
+        ):
+            router.get(host="crt.sh").respond(json=[{"name_value": "\n".join(hosts)}])
+            router.route(host="exposed-test.com").respond(200, text="<html></html>")
+            router.route().mock(side_effect=answer)
+            # Submitted as a URL: the validator reduces it to the domain.
+            resp = await client.post("/api/scans", json={"domain": "https://Exposed-Test.com/contact"})
+            assert resp.json()["domain"] == "exposed-test.com"
+            scan_id = resp.json()["id"]
+            await run_scan(scan_id, resp.json()["domain"])
+            data = (await client.get(f"/api/scans/{scan_id}")).json()
+
+        assert data["status"] == "completed"
+        module = next(m for m in data["modules"] if m["name"] == "subdomains")
+        assert module["status"] == "completed"
+        return module, requested
+
+    async def test_pages_and_password_prompts_give_one_medium_finding(
+        self, client, fake_dns, isolated_db
+    ):
+        module, _ = await self._subdomains_module(client, fake_dns, {
+            "blog": (httpx.Response(200, text="<html></html>"), httpx.Response(200)),
+            "admin": (httpx.Response(401), httpx.ConnectError("refused")),
+            "www": (
+                httpx.Response(301, headers={"Location": "https://www.exposed-test.com/"}),
+                httpx.Response(200),
+            ),
+        })
+
+        [finding] = [f for f in module["findings"] if f["severity"] != "info"]
+        assert (finding["severity"], finding["title"]) == ("medium", self.TITLE)
+        assert (
+            "admin.exposed-test.com (password prompt, HTTPS not available), "
+            "blog.exposed-test.com (page, HTTPS available)."
+        ) in finding["description"]
+        assert "www.exposed-test.com" not in finding["description"]
+        assert finding["remediation"]
+        assert module["score"] == 90
+
+        # The API does not expose raw_data: read it from the database.
+        async with isolated_db() as session:
+            raw_data = await session.scalar(
+                select(Finding.raw_data).where(Finding.title == self.TITLE)
+            )
+        assert json.loads(raw_data) == {"plain_http_subdomains": [
+            {
+                "host": "admin.exposed-test.com", "status": 401,
+                "url": "http://admin.exposed-test.com", "https_available": False,
+            },
+            {
+                "host": "blog.exposed-test.com", "status": 200,
+                "url": "http://blog.exposed-test.com", "https_available": True,
+            },
+        ]}
+
+    @pytest.mark.parametrize("plain, secure", [
+        (
+            httpx.Response(308, headers={"Location": "https://www.exposed-test.com/"}),
+            httpx.Response(200),
+        ),
+        (httpx.Response(403), httpx.Response(200)),
+        (httpx.Response(404), httpx.Response(200)),
+        (httpx.Response(503), httpx.Response(200)),
+        (httpx.ConnectError("Network is unreachable"), httpx.ConnectError("Network is unreachable")),
+        (httpx.ConnectTimeout("timed out"), httpx.ConnectTimeout("timed out")),
+    ], ids=["to-https", "403", "404", "503", "network-down", "timeout"])
+    async def test_other_answers_cost_nothing(self, client, fake_dns, plain, secure):
+        module, requested = await self._subdomains_module(client, fake_dns, {"www": (plain, secure)})
+
+        assert requested == {"http://www.exposed-test.com", "https://www.exposed-test.com"}
+        assert [f["severity"] for f in module["findings"]] == ["info"]
+        assert module["score"] == 100
+
+    async def test_internal_address_is_not_contacted(self, client, fake_dns):
+        page = httpx.Response(200)
+        module, requested = await self._subdomains_module(
+            client, fake_dns, {"intranet": (page, page)},
+            addresses={"intranet.exposed-test.com": ["192.168.1.10"]},
+        )
+
+        assert requested == set()
+        assert [f["severity"] for f in module["findings"]] == ["info"]
+        assert module["score"] == 100
+
+    async def test_same_30_subdomains_at_each_scan(self, client, fake_dns):
+        names = [f"s{i:02}" for i in range(40)]
+        page = httpx.Response(200)
+        module, requested = await self._subdomains_module(
+            client, fake_dns, {name: (page, page) for name in reversed(names)}
+        )
+
+        assert requested == {
+            f"{scheme}://{name}.exposed-test.com"
+            for name in names[:30] for scheme in ("http", "https")
+        }
+        [finding] = [f for f in module["findings"] if f["severity"] != "info"]
+        assert finding["description"].count("(page, HTTPS available)") == 30
+        assert module["score"] == 90
+
+
+# ===================================================================
 # Leaks module: unverified results and privacy
 # ===================================================================
 
