@@ -140,7 +140,7 @@ class TestIncompleteCertChain:
 
 
 class TestMassiveSubdomains:
-    async def test_thousands_of_subdomains_capped_in_description(self):
+    async def test_thousands_of_subdomains_capped_in_description(self, fake_dns):
         """crt.sh returns 5000 subdomains — the description is truncated to 20."""
         scanner = SubdomainsScanner()
         huge_result = [
@@ -148,16 +148,20 @@ class TestMassiveSubdomains:
             for i in range(5000)
         ]
 
+        fake_dns({f"sub{i}.example.com": ["93.184.216.34"] for i in range(5000)})
+
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=huge_result)
             )
-            # The takeover checks will also be called — mock httpx for the first 30
-            respx.get(url__regex=r"https://sub\d+\.example\.com").mock(
+            # The takeover check probes 30 subdomains
+            probes = respx.get("https://93.184.216.34/").mock(
                 return_value=httpx.Response(200, text="OK")
             )
 
             result = await scanner.scan("example.com")
+
+        assert probes.call_count == 30
 
         # Info finding with the total count
         info = [f for f in result.findings if "5000" in f.title or "subdomain" in f.title]

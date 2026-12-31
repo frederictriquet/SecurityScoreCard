@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import socketserver
 import tempfile
 import threading
@@ -122,6 +123,35 @@ def mock_resolver():
     resolver = AsyncMock(spec=dns.asyncresolver.Resolver)
     resolver.nameservers = ["8.8.8.8", "1.1.1.1"]
     return resolver
+
+
+@pytest.fixture
+def fake_dns(monkeypatch):
+    """Replace the system name lookup: ``fake_dns({host: [address, ...]})``.
+
+    IP addresses resolve to themselves and any other host is unknown. Returns the list of
+    the hosts looked up.
+    """
+    def install(records: dict[str, list[str]]) -> list[str]:
+        lookups: list[str] = []
+        system_lookup = socket.getaddrinfo
+
+        def lookup(host, port, family=0, type=0, proto=0, flags=0):
+            lookups.append(host)
+            if host not in records:
+                return system_lookup(host, port, family, type, proto, socket.AI_NUMERICHOST)
+            return [
+                (
+                    socket.AF_INET6 if ":" in address else socket.AF_INET,
+                    socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port or 0),
+                )
+                for address in records[host]
+            ]
+
+        monkeypatch.setattr(socket, "getaddrinfo", lookup)
+        return lookups
+
+    return install
 
 
 # ---------------------------------------------------------------------------

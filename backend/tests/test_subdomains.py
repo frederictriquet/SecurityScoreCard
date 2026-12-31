@@ -1,14 +1,28 @@
 """Tests for app.scanners.subdomains — SubdomainsScanner, crt.sh, takeover."""
 
+import asyncio
+import socket
+import ssl
+import threading
+from datetime import datetime, timedelta, timezone
+
 import pytest
-from unittest.mock import patch, AsyncMock, MagicMock
+from unittest.mock import patch, AsyncMock
 
 import httpx
+import respx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from app.scanners.subdomains import (
+    MAX_REDIRECTS,
     SubdomainsScanner,
-    _fetch_subdomains,
     _check_takeover,
+    _fetch_subdomains,
+    _get_public,
+    _probe_client,
     TAKEOVER_SIGNATURES,
 )
 from app.scanners.base import FindingData
@@ -57,8 +71,6 @@ class TestTakeoverSignatures:
 
 class TestFetchSubdomains:
     async def test_parses_crt_sh_response(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=[
@@ -73,8 +85,6 @@ class TestFetchSubdomains:
         assert "example.com" in result  # *.example.com → example.com after strip
 
     async def test_filters_unrelated_domains(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=[
@@ -87,8 +97,6 @@ class TestFetchSubdomains:
         assert "evil.other.com" not in result
 
     async def test_handles_multiline_name_value(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=[
@@ -100,8 +108,6 @@ class TestFetchSubdomains:
         assert "api.example.com" in result
 
     async def test_deduplicates_results(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=[
@@ -114,8 +120,6 @@ class TestFetchSubdomains:
         assert len([s for s in result if s == "www.example.com"]) == 1
 
     async def test_includes_bare_domain(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=[
@@ -126,8 +130,6 @@ class TestFetchSubdomains:
         assert "example.com" in result
 
     async def test_empty_response(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, json=[])
@@ -136,8 +138,6 @@ class TestFetchSubdomains:
         assert result == set()
 
     async def test_connection_error_returns_empty(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 side_effect=httpx.ConnectError("timeout")
@@ -146,8 +146,6 @@ class TestFetchSubdomains:
         assert result == set()
 
     async def test_invalid_json_returns_empty(self):
-        import respx
-
         with respx.mock:
             respx.get("https://crt.sh/").mock(
                 return_value=httpx.Response(200, text="not json")
@@ -161,88 +159,297 @@ class TestFetchSubdomains:
 # ===================================================================
 
 
+PUBLIC = "93.184.216.34"
+OTHER_PUBLIC = "185.199.108.153"
+
+
+@pytest.fixture
+def web():
+    """Serve the given responses by host name and record the requests sent.
+
+    A request is recorded as (address contacted, URL with the host name).
+    """
+    with respx.mock(assert_all_called=False) as router:
+        def install(responses: dict[str, httpx.Response | Exception]) -> list[tuple[str, str]]:
+            sent: list[tuple[str, str]] = []
+
+            def answer(request: httpx.Request) -> httpx.Response:
+                host = request.headers["Host"]
+                assert request.extensions["sni_hostname"] == host
+                sent.append((request.url.host, str(request.url.copy_with(host=host))))
+                response = responses[host]
+                if isinstance(response, Exception):
+                    raise response
+                return response
+
+            router.route().mock(side_effect=answer)
+            return sent
+
+        yield install
+
+
+def _redirect(location: str) -> httpx.Response:
+    return httpx.Response(302, headers={"Location": location})
+
+
 class TestCheckTakeover:
-    async def test_takeover_detected(self):
-        """A subdomain redirecting to a third-party service with a 404 → a single finding."""
+    async def test_takeover_detected_after_redirect(self, fake_dns, web):
+        fake_dns({"old.example.com": [PUBLIC], "gone.github.io": [OTHER_PUBLIC]})
+        sent = web({
+            "old.example.com": _redirect("https://gone.github.io/page"),
+            "gone.github.io": httpx.Response(404),
+        })
         findings = []
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
 
-            mock_resp = MagicMock()
-            mock_resp.status_code = 404
-            mock_resp.url = "https://dangling.github.io"
-            mock_client.get = AsyncMock(return_value=mock_resp)
+        await _check_takeover({"old.example.com"}, findings)
 
-            await _check_takeover({"dangling.example.com"}, findings)
+        assert sent == [
+            (PUBLIC, "https://old.example.com/"),
+            (OTHER_PUBLIC, "https://gone.github.io/page"),
+        ]
+        [finding] = findings
+        assert finding.severity == "high"
+        assert finding.title == "Potential subdomain takeover: old.example.com"
+        assert "github.io" in finding.description
 
+    async def test_relative_redirect_keeps_the_host_name(self, fake_dns, web):
+        """The signature is searched in the URL with the host name, not the address."""
+        fake_dns({"app.herokuapp.com": [PUBLIC]})
+        responses = iter([_redirect("/missing"), httpx.Response(404)])
+
+        class Responses(dict):
+            def __missing__(self, host):
+                return next(responses)
+
+        sent = web(Responses())
+        findings = []
+
+        await _check_takeover({"app.herokuapp.com"}, findings)
+
+        assert sent[-1] == (PUBLIC, "https://app.herokuapp.com/missing")
         assert len(findings) == 1
-        assert findings[0].severity == "high"
-        assert "takeover" in findings[0].title.lower()
-        assert "github.io" in findings[0].description
 
-    async def test_no_takeover_200_response(self):
+    @pytest.mark.parametrize("response", [
+        httpx.Response(200),
+        httpx.Response(404),  # no known service in the URL
+        httpx.ConnectError("refused"),
+    ])
+    async def test_no_takeover(self, fake_dns, web, response):
+        fake_dns({"www.example.com": [PUBLIC]})
+        sent = web({"www.example.com": response})
         findings = []
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
 
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.url = "https://www.example.com"
-            mock_client.get = AsyncMock(return_value=mock_resp)
+        await _check_takeover({"www.example.com"}, findings)
 
-            await _check_takeover({"www.example.com"}, findings)
-        assert len(findings) == 0
+        assert len(sent) == 1
+        assert findings == []
 
-    async def test_404_without_takeover_signature(self):
-        """A 404 whose URL contains no service signature → no finding."""
-        findings = []
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-
-            mock_resp = MagicMock()
-            mock_resp.status_code = 404
-            mock_resp.url = "https://sub.example.com"  # no known signature
-            mock_client.get = AsyncMock(return_value=mock_resp)
-
-            await _check_takeover({"sub.example.com"}, findings)
-        assert len(findings) == 0
-
-    async def test_connection_error_silent(self):
-        findings = []
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
-
-            mock_client.get = AsyncMock(side_effect=httpx.ConnectError("timeout"))
-
-            await _check_takeover({"sub.example.com"}, findings)
-        assert len(findings) == 0
-
-    async def test_limits_to_30_subdomains(self):
-        """The code limits to 30 subdomains × len(TAKEOVER_SIGNATURES) requests."""
-        findings = []
+    async def test_limits_to_30_subdomains(self, fake_dns, web):
         subs = {f"sub{i}.example.com" for i in range(50)}
+        fake_dns({sub: [PUBLIC] for sub in subs})
+        sent = web({sub: httpx.Response(200) for sub in subs})
 
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+        await _check_takeover(subs, [])
 
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.url = "https://sub.example.com"
-            mock_client.get = AsyncMock(return_value=mock_resp)
+        assert len(sent) == 30
 
-            await _check_takeover(subs, findings)
-            # 50 subdomains but limited to 30, 1 request per subdomain
-            assert mock_client.get.call_count == 30
+
+# ===================================================================
+# Internal addresses
+# ===================================================================
+
+
+INTERNAL = [
+    "10.0.0.1", "172.16.0.1", "192.168.1.1",  # private
+    "127.0.0.1", "::1",  # loopback
+    "169.254.169.254", "fe80::1",  # link-local
+    "100.64.0.1",  # shared address space
+    "240.0.0.1", "64:ff9b::a00:1",  # reserved
+    "224.0.0.1", "ff0e::1",  # multicast
+    "0.0.0.0", "::",  # unspecified
+    "fc00::1", "fec0::1",  # unique local, site-local
+    "::ffff:10.0.0.1", "::ffff:169.254.169.254",  # IPv4-mapped
+]
+
+
+async def _scan(subdomain: str) -> list[FindingData]:
+    """Scan example.com, whose certificate logs only contain the given subdomain."""
+    with patch(
+        "app.scanners.subdomains._fetch_subdomains", AsyncMock(return_value={subdomain})
+    ):
+        result = await SubdomainsScanner().scan("example.com")
+    return [f for f in result.findings if f.severity != "info"]
+
+
+class TestInternalAddresses:
+    @pytest.mark.parametrize("address", INTERNAL)
+    async def test_not_contacted(self, fake_dns, web, address):
+        fake_dns({"intranet.example.com": [address]})
+        sent = web({})
+
+        assert await _scan("intranet.example.com") == []
+        assert sent == []
+
+    @pytest.mark.parametrize("addresses", [
+        [PUBLIC, "10.0.0.1"], ["2606:4700::1", "10.0.0.1"], [PUBLIC, "fc00::1"],
+    ])
+    async def test_one_internal_address_is_enough(self, fake_dns, web, addresses):
+        fake_dns({"mixed.example.com": addresses})
+        sent = web({})
+
+        assert await _scan("mixed.example.com") == []
+        assert sent == []
+
+    @pytest.mark.parametrize("address", INTERNAL)
+    async def test_not_contacted_after_redirect(self, fake_dns, web, address):
+        """The internal host would yield a finding if it were contacted."""
+        fake_dns({"www.example.com": [PUBLIC], "gone.github.io": [address]})
+        sent = web({
+            "www.example.com": _redirect("https://gone.github.io/"),
+            "gone.github.io": httpx.Response(404),
+        })
+
+        assert await _scan("www.example.com") == []
+        assert sent == [(PUBLIC, "https://www.example.com/")]
+
+    @pytest.mark.parametrize("location", [
+        "http://127.0.0.1:8000/api/scans", "http://[::1]/", "http://[::ffff:127.0.0.1]/",
+        "http://2130706433/", "//169.254.169.254/latest/meta-data/",
+    ])
+    async def test_redirect_to_a_literal_address(self, fake_dns, web, location):
+        fake_dns({"www.example.com": [PUBLIC]})
+        sent = web({"www.example.com": _redirect(location)})
+
+        assert await _scan("www.example.com") == []
+        assert sent == [(PUBLIC, "https://www.example.com/")]
+
+    @pytest.mark.parametrize("address", ["2606:4700::1", f"::ffff:{PUBLIC}"])
+    async def test_public_ipv6_is_contacted(self, fake_dns, web, address):
+        fake_dns({"gone.github.io": [address]})
+        sent = web({"gone.github.io": httpx.Response(404)})
+
+        assert len(await _scan("gone.github.io")) == 1
+        assert len(sent) == 1
+
+    async def test_single_lookup_per_request(self, fake_dns, web):
+        """A second lookup could return an internal address (DNS rebinding)."""
+        lookups = fake_dns({"www.example.com": [PUBLIC]})
+        web({"www.example.com": httpx.Response(200)})
+
+        await _scan("www.example.com")
+
+        assert lookups == ["www.example.com"]
+
+
+class TestProbeErrors:
+    """A probe that cannot complete yields a warning, never a finding nor a crash."""
+
+    @pytest.mark.parametrize("location", [
+        "https://www.example.com/",  # endless redirect
+        "ftp://www.example.com/",
+        "https://exa mple.com:port/",
+        f"https://{'a' * 64}.example.com/",  # label too long to be resolved
+    ])
+    async def test_unusable_redirect(self, fake_dns, web, caplog, location):
+        fake_dns({"www.example.com": [PUBLIC]})
+        sent = web({"www.example.com": _redirect(location)})
+
+        assert await _scan("www.example.com") == []
+        assert 1 <= len(sent) <= MAX_REDIRECTS + 1
+        assert "1 of 1 probes failed (www.example.com)" in caplog.text
+
+    async def test_slow_lookup(self, monkeypatch, web, caplog):
+        release = threading.Event()
+        monkeypatch.setattr("app.scanners.subdomains.PROBE_TIMEOUT", 0.05)
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: release.wait(10))
+        sent = web({})
+
+        try:
+            assert await _scan("www.example.com") == []
+        finally:
+            release.set()
+
+        assert sent == []
+        assert "timed out" in caplog.text
+
+    async def test_next_address_when_the_first_is_unreachable(self, fake_dns):
+        fake_dns({"gone.github.io": ["2606:4700::1", PUBLIC]})
+        with respx.mock:
+            respx.get("https://[2606:4700::1]/").mock(side_effect=httpx.ConnectError("no IPv6"))
+            respx.get(f"https://{PUBLIC}/").mock(return_value=httpx.Response(404))
+
+            assert len(await _scan("gone.github.io")) == 1
+
+
+class TestPinnedConnection:
+    async def test_each_host_gets_its_own_tls_session(self, fake_dns, monkeypatch, tmp_path):
+        """Through real TLS connections, to two hosts that share an address.
+
+        The certificate is checked against the host name and each request uses a connection
+        opened for its host, without the cookies of the other one.
+        """
+        hosts = ["a.example.com", "b.example.com"]
+        cert, key = _certificate(tmp_path, hosts)
+        monkeypatch.setenv("SSL_CERT_FILE", cert)
+        monkeypatch.setattr("app.scanners.subdomains._is_public", lambda address: True)
+        fake_dns({host: ["127.0.0.1"] for host in [*hosts, "c.example.com"]})
+        requests = []
+
+        async def serve(reader, writer):
+            sni = names.pop()
+            try:
+                while head := await reader.readuntil(b"\r\n\r\n"):
+                    headers = httpx.Headers(
+                        [line.split(": ", 1) for line in head.decode().split("\r\n")[1:-2]]
+                    )
+                    requests.append((sni, headers["Host"], headers.get("Cookie")))
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nSet-Cookie: s=1\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass  # closed by the client
+            finally:
+                writer.close()
+
+        names = []
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        context.sni_callback = lambda sock, name, ctx: names.append(name)
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=context)
+        port = server.sockets[0].getsockname()[1]
+
+        async with server, _probe_client() as client:
+            for host in hosts:
+                response, url = await _get_public(client, f"https://{host}:{port}/")
+                assert (response.status_code, str(url)) == (200, f"https://{host}:{port}/")
+            with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                await _get_public(client, f"https://c.example.com:{port}/")
+
+        assert requests == [(host, f"{host}:{port}", None) for host in hosts]
+
+
+def _certificate(directory, hosts: list[str]) -> tuple[str, str]:
+    """Write a self-signed certificate and its key, and return their paths."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]), False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = directory / "cert.pem", directory / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    return str(cert_path), str(key_path)
 
 
 # ===================================================================

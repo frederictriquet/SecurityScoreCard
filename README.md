@@ -91,7 +91,7 @@ The same operations are available through the API: see [`/api/schedules`](docs/D
 - **Open relay, possible false positives**: the test stops before `DATA`, so a finding means that the server accepted the external recipient, not that it would deliver the message. A server can still reject the message after `DATA`. A server that trusts the network of the scanner can also accept the recipient without being open to everyone.
 - **Open relay, possible false negatives**: sender and recipient are both at `example.com`, whose DNS declares that it neither sends mail (SPF `-all`) nor receives it (null MX). A server that checks these records can refuse the test and still relay to other domains.
 - **SURBL / URIBL**: both refuse queries from large public DNS resolvers, so listings can be missed when the host uses one.
-- **Subdomain takeover**: at most 30 subdomains are probed per scan.
+- **Subdomain takeover**: at most 30 subdomains are probed per scan. A subdomain is not contacted if one of its addresses is not public (private, loopback, link-local...), so that a scan cannot reach the internal network of the scanner. The same rule applies to each redirect. Skipped subdomains give no finding and no warning.
 - **Scheduled scans, server down**: a server that no longer responds while its DNS still answers does not always lower the score, so it may not trigger an alert. Do not rely on the alerts to monitor availability.
 
 ## Stack

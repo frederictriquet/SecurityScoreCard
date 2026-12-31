@@ -1,4 +1,7 @@
+import asyncio
+import ipaddress
 import logging
+import socket
 
 import httpx
 
@@ -14,6 +17,9 @@ from app.scanners.base import (
 logger = logging.getLogger(__name__)
 
 CRT_SH_URL = "https://crt.sh/"
+
+PROBE_TIMEOUT = 5  # seconds, for the name lookup and for each network operation
+MAX_REDIRECTS = 10
 
 # Common services that an abandoned CNAME may point to
 TAKEOVER_SIGNATURES = [
@@ -100,17 +106,107 @@ async def _fetch_subdomains(domain: str) -> set[str]:
     return subdomains
 
 
+# The certificate logs of a domain are public and its DNS records are controlled by its
+# owner: a subdomain can lead to the internal network of the scanner, directly or through
+# a redirect. Every request to a subdomain must go through _get_public.
+
+
+def _is_public(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    if ip.version == 6:
+        if ip.is_site_local:  # fec0::/10, deprecated and not covered by is_global
+            return False
+        ip = ip.ipv4_mapped or ip
+    # is_global already excludes private, loopback, link-local, unspecified and shared
+    # (100.64.0.0/10) addresses, but not every multicast or reserved range.
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
+async def _resolve_public(host: str) -> list[str]:
+    """Return the addresses of a host, none if at least one of them is not public.
+
+    Raises OSError or UnicodeError when the name cannot be resolved.
+    """
+    lookup = asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    infos = await asyncio.wait_for(lookup, PROBE_TIMEOUT)
+    addresses = list(dict.fromkeys(info[4][0] for info in infos))
+    internal = [address for address in addresses if not _is_public(address)]
+    if internal:
+        logger.debug("subdomains: %s not contacted, internal address %s", host, internal[0])
+        return []
+    return addresses
+
+
+def _probe_client() -> httpx.AsyncClient:
+    """Client for _get_public.
+
+    Requests are addressed to IP addresses, so a kept-alive connection would be reused for
+    another host of the same server, with the certificate and SNI of the first one.
+    """
+    return httpx.AsyncClient(
+        timeout=PROBE_TIMEOUT,
+        follow_redirects=False,
+        limits=httpx.Limits(max_keepalive_connections=0),
+    )
+
+
+async def _get_public(
+    client: httpx.AsyncClient, url: str
+) -> tuple[httpx.Response, httpx.URL] | None:
+    """GET a URL and follow its redirects, contacting public addresses only.
+
+    Returns the last response and its URL (``response.url`` holds the IP address instead of
+    the host name), or None if the URL or a redirect leads to an internal address.
+    """
+    current = httpx.URL(url)
+    for _ in range(MAX_REDIRECTS + 1):
+        if current.scheme not in ("http", "https"):
+            raise httpx.UnsupportedProtocol(f"unsupported protocol in {current}")
+        addresses = await _resolve_public(current.raw_host.decode("ascii"))
+        if not addresses:
+            return None
+        response = await _get_pinned(client, current, addresses)
+        if not response.has_redirect_location:
+            return response, current
+        current = current.join(response.headers["Location"])
+    raise httpx.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects")
+
+
+async def _get_pinned(
+    client: httpx.AsyncClient, url: httpx.URL, addresses: list[str]
+) -> httpx.Response:
+    """GET a URL from already validated addresses, without a second name lookup."""
+    error: httpx.ConnectError | None = None
+    for address in addresses:
+        request = client.build_request(
+            "GET",
+            url.copy_with(host=address),
+            headers={"Host": url.netloc.decode("ascii")},
+            extensions={"sni_hostname": url.raw_host.decode("ascii")},
+        )
+        # The cookie jar only sees the IP address, which unrelated hosts can share.
+        request.headers.pop("Cookie", None)
+        try:
+            return await client.send(request)
+        except httpx.ConnectError as exc:  # e.g. IPv6 address without IPv6 connectivity
+            error = exc
+    raise error or httpx.ConnectError(f"no address for {url.host}")
+
+
 async def _check_takeover(subdomains: set[str], findings: list) -> None:
     probed = list(subdomains)[:30]  # limit the number of requests
     failures: dict[str, BaseException | str] = {}
-    async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
+    async with _probe_client() as client:
         for sub in probed:
             try:
-                resp = await client.get(f"https://{sub}")
+                result = await _get_public(client, f"https://{sub}")
+                if result is None:
+                    continue
+                resp, final_url = result
                 if resp.status_code != 404:
                     continue
                 # Heuristic detection: final URL points to a known third-party service
-                url_str = str(resp.url)
+                url_str = str(final_url)
                 matched = next(
                     (sig for sig in TAKEOVER_SIGNATURES if sig in url_str),
                     None,
@@ -122,7 +218,8 @@ async def _check_takeover(subdomains: set[str], findings: list) -> None:
                         description=f"The subdomain responds with a 404 from a third-party service ({matched}).",
                         remediation=f"Remove the CNAME for {sub} or claim the resource on the service.",
                     ))
-            except httpx.HTTPError as exc:
+            # ValueError includes UnicodeError, raised for names that cannot be encoded.
+            except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL) as exc:
                 if is_unknown_host(exc):
                     # Expected: the certificate logs keep the names of deleted hosts.
                     logger.debug("subdomains: %s has no address", sub)

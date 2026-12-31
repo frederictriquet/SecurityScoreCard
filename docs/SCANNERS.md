@@ -90,6 +90,13 @@ Steps:
 - Checks whether some subdomains point to abandoned services (dangling DNS)
 - Findings = subdomains with a CNAME to nonexistent services (potential subdomain takeover)
 
+**Internal addresses**: requests to subdomains go through `_get_public`, which any new check that contacts a subdomain must use.
+
+- The host is resolved (IPv4 and IPv6) and not contacted if at least one address is private, loopback, link-local, reserved, multicast, unspecified, in `100.64.0.0/10`, or an IPv6 address mapping such an IPv4 address
+- Redirects are followed manually, at most 10, and each host is checked in the same way
+- The connection goes to the checked address, with the host name in the `Host` header and the TLS SNI, so that a second DNS lookup cannot lead elsewhere
+- A subdomain skipped for this reason, or without an address, is logged at debug level only; any other failed probe is reported in a warning. None of them yields a finding
+
 ---
 
 ## Leaks Scanner (`leaks.py`)
