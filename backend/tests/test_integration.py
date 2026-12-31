@@ -7,6 +7,9 @@ Only network I/O is mocked (DNS, SSL, HTTP, socket).
 The real scanners, the real orchestrator and the real DB are used.
 """
 
+import json
+import socket
+
 import pytest
 from unittest.mock import patch, AsyncMock, MagicMock
 from datetime import datetime, timezone, timedelta
@@ -16,10 +19,13 @@ import dns.resolver
 import httpx
 import respx
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from app.main import app
 from app.limiter import limiter
 from app.models import Scan, ScanModule, Finding
+from app.scanners.dns import _probe_open_relay
+from tests.conftest import fake_smtp_server
 
 
 # ===================================================================
@@ -50,7 +56,8 @@ def _no_external_io():
     """Cut the network paths the per-test patches do not cover.
 
     The mocked DNS resolver only covers the dns scanner module: the SMTP
-    STARTTLS probe (real DNS lookups + outbound port-25 connections), the
+    STARTTLS and open relay probes (real DNS lookups + outbound port-25
+    connections), the
     SURBL/URIBL and PhishTank reputation lookups and the hstspreload.org API
     call would otherwise hit the real network. Each is forced to its
     indeterminate / no-op outcome so the suite passes with the network
@@ -63,6 +70,7 @@ def _no_external_io():
             "app.scanners.dns._probe_starttls",
             return_value=MxProbeResult(starttls=None),
         ),
+        patch("app.scanners.dns._probe_open_relay", return_value=None),
         patch("app.scanners.reputation._check_surbl_uribl", new_callable=AsyncMock),
         patch("app.scanners.reputation._check_phishtank", new_callable=AsyncMock),
         patch(
@@ -703,6 +711,115 @@ class TestFullIntegration:
         # The grade matches the score
         from app.scanners.orchestrator import score_to_grade
         assert data["grade"] == score_to_grade(data["score"])
+
+
+# ===================================================================
+# Open relay check
+# ===================================================================
+
+
+class TestOpenRelayIntegration:
+    """Check 9.3, from the API request to the API response.
+
+    The real probe talks to a local SMTP server standing in for the MX.
+    """
+
+    async def _dns_module(self, client, port):
+        from app.scanners.orchestrator import run_scan
+
+        def probe_local_server(mx_host):
+            return _probe_open_relay("127.0.0.1", port=port)
+
+        rep_patches = _reputation_patches()
+        with (
+            patch("app.scanners.dns.dns.asyncresolver.Resolver", return_value=_dns_mock()),
+            patch("app.scanners.dns._probe_open_relay", side_effect=probe_local_server),
+            patch("app.scanners.tls._get_cert_info", new_callable=AsyncMock, return_value=_ssl_mock_context()),
+            patch("app.scanners.testssl_runner.is_available", return_value=False),
+            rep_patches["resolve_ips"],
+            rep_patches["spamhaus"],
+            rep_patches["env_key"],
+            patch("app.scanners.subdomains._fetch_subdomains", new_callable=AsyncMock, return_value=set()),
+            patch("app.scanners.ports.is_available", return_value=False),
+            patch("app.scanners.ports._check_whois", new_callable=AsyncMock),
+            respx.mock(assert_all_called=False) as router,
+        ):
+            router.route(url__regex=r"https?://relay-test\.com.*").mock(
+                return_value=httpx.Response(200, text="<html></html>")
+            )
+            # Submitted as a URL: the validator reduces it to the domain.
+            resp = await client.post("/api/scans", json={"domain": "https://Relay-Test.com/contact"})
+            assert resp.json()["domain"] == "relay-test.com"
+            scan_id = resp.json()["id"]
+            await run_scan(scan_id, resp.json()["domain"])
+            data = (await client.get(f"/api/scans/{scan_id}")).json()
+
+        assert data["status"] == "completed"
+        module = next(m for m in data["modules"] if m["name"] == "dns")
+        assert module["status"] == "completed"
+        return module
+
+    @staticmethod
+    def _relay_findings(module):
+        return [f for f in module["findings"] if "relay" in f["title"].lower()]
+
+    async def test_disabled_by_default(self, client, monkeypatch):
+        monkeypatch.delenv("OPEN_RELAY_CHECK", raising=False)
+        with fake_smtp_server(RCPT="250 OK") as (port, received):
+            module = await self._dns_module(client, port)
+        assert received == []
+        assert self._relay_findings(module) == []
+
+    async def test_accepted_relay_is_critical(self, client, monkeypatch, isolated_db):
+        with fake_smtp_server(RCPT="250 OK") as (port, received):
+            monkeypatch.delenv("OPEN_RELAY_CHECK", raising=False)
+            baseline = await self._dns_module(client, port)
+            monkeypatch.setenv("OPEN_RELAY_CHECK", "true")
+            module = await self._dns_module(client, port)
+
+        assert [line.split(" ")[0].upper() for line in received] == ["EHLO", "MAIL", "RCPT", "QUIT"]
+        findings = self._relay_findings(module)
+        assert len(findings) == 1
+        assert findings[0]["severity"] == "critical"
+        assert "mail.test.com" in findings[0]["description"]
+        assert "before the DATA command" in findings[0]["description"]
+        assert findings[0]["remediation"]
+        assert module["score"] == baseline["score"] - 30
+
+        # The API does not expose raw_data: read it from the database.
+        async with isolated_db() as session:
+            raw_data = await session.scalar(
+                select(Finding.raw_data).where(Finding.severity == "critical")
+            )
+        assert json.loads(raw_data) == {"mx_open_relay": ["mail.test.com"]}
+
+    @pytest.mark.parametrize("replies", [
+        {"RCPT": "554 Relay access denied"},
+        {"RCPT": "450 Try again later"},
+        {"EHLO": "550 Go away"},
+    ], ids=["refused", "temporary", "ehlo-refused"])
+    async def test_no_accepted_relay_costs_nothing(self, client, monkeypatch, replies):
+        with fake_smtp_server(**replies) as (port, received):
+            monkeypatch.delenv("OPEN_RELAY_CHECK", raising=False)
+            baseline = await self._dns_module(client, port)
+            assert received == []
+            monkeypatch.setenv("OPEN_RELAY_CHECK", "true")
+            module = await self._dns_module(client, port)
+        assert received
+        assert self._relay_findings(module) == []
+        assert module["score"] == baseline["score"]
+
+    async def test_unreachable_mx_costs_nothing(self, client, monkeypatch):
+        # Bound but not listening: the port refuses connections.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            monkeypatch.delenv("OPEN_RELAY_CHECK", raising=False)
+            baseline = await self._dns_module(client, port)
+            monkeypatch.setenv("OPEN_RELAY_CHECK", "true")
+            module = await self._dns_module(client, port)
+        assert self._relay_findings(module) == []
+        assert module["score"] == baseline["score"]
 
 
 # ===================================================================

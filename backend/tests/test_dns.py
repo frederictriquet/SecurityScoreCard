@@ -1,10 +1,9 @@
 """Tests for app.scanners.dns — DnsScanner and all its checks."""
 
+import json
 import logging
 import socket
-import socketserver
 import threading
-from contextlib import contextmanager
 
 import pytest
 from unittest.mock import AsyncMock, patch
@@ -15,7 +14,7 @@ import dns.asyncresolver
 
 from app.scanners.dns import DnsScanner, MxProbeResult, _probe_open_relay
 from app.scanners.base import FindingData
-from tests.conftest import FakeDnsAnswer, FakeTxtRecord, FakeMxRecord
+from tests.conftest import FakeDnsAnswer, FakeTxtRecord, FakeMxRecord, fake_smtp_server
 
 
 @pytest.fixture
@@ -548,7 +547,8 @@ class TestMxTlsCert:
             with patch("app.scanners.dns._probe_starttls",
                        return_value=MxProbeResult(
                            starttls=True, cert_ok=False,
-                           cert_error="self-signed certificate")):
+                           cert_error="self-signed certificate")), \
+                 patch("app.scanners.dns._probe_open_relay", return_value=None):
                 result = await scanner.scan("example.com")
 
         cert_findings = [f for f in result.findings
@@ -563,46 +563,6 @@ class TestMxTlsCert:
 # ===================================================================
 # Open relay probe
 # ===================================================================
-
-
-@contextmanager
-def fake_smtp_server(**replies: str | None):
-    """Run a local SMTP server and yield ``(port, received command lines)``.
-
-    ``replies`` overrides the reply to a verb; None means never answering it.
-    """
-    answers = {
-        "EHLO": "250 fake.test",
-        "MAIL": "250 OK",
-        "RCPT": "250 OK",
-        "DATA": "354 Go ahead",
-        "QUIT": "221 Bye",
-        **replies,
-    }
-    received: list[str] = []
-
-    class Handler(socketserver.StreamRequestHandler):
-        def handle(self):
-            self.wfile.write(b"220 fake.test ESMTP\r\n")
-            for raw in self.rfile:
-                line = raw.decode("ascii").rstrip("\r\n")
-                received.append(line)
-                verb = line.split(" ")[0].upper()
-                answer = answers.get(verb, "502 Command not implemented")
-                if answer is None:
-                    continue
-                self.wfile.write(f"{answer}\r\n".encode("ascii"))
-                if verb == "QUIT":
-                    return
-
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-        thread.start()
-        try:
-            yield server.server_address[1], received
-        finally:
-            server.shutdown()
-            thread.join()
 
 
 def _verbs(received: list[str]) -> list[str]:
@@ -664,6 +624,92 @@ class TestOpenRelayProbe:
         with fake_smtp_server(QUIT="500 Oops") as (port, received):
             assert _probe_open_relay("127.0.0.1", port=port) is True
         assert _verbs(received) == ["EHLO", "MAIL", "RCPT", "QUIT"]
+
+
+class TestOpenRelayCheck:
+    """_check_open_relay: activation, host selection and time limits."""
+
+    @pytest.fixture
+    def enabled(self, monkeypatch):
+        monkeypatch.setenv("OPEN_RELAY_CHECK", "true")
+
+    @staticmethod
+    def _with_mx(resolver, *hosts):
+        resolver.resolve = AsyncMock(
+            return_value=FakeDnsAnswer([FakeMxRecord(h) for h in hosts])
+        )
+
+    @pytest.mark.parametrize("value, probed", [
+        (None, False), ("", False), ("false", False), ("0", False),
+        ("true", True), ("TRUE", True), ("1", True), (" yes ", True),
+    ])
+    async def test_activation(self, scanner, resolver, monkeypatch, value, probed):
+        if value is None:
+            monkeypatch.delenv("OPEN_RELAY_CHECK", raising=False)
+        else:
+            monkeypatch.setenv("OPEN_RELAY_CHECK", value)
+        self._with_mx(resolver, "mail.example.com.")
+        findings: list[FindingData] = []
+        with patch("app.scanners.dns._probe_open_relay", return_value=True) as probe:
+            await scanner._check_open_relay("example.com", resolver, findings)
+        assert probe.called is probed
+        assert len(findings) == probed
+
+    async def test_single_finding_lists_only_accepting_hosts(self, scanner, resolver, enabled):
+        """At most 3 hosts are probed, all at the same time."""
+        self._with_mx(resolver, "mx1.test.", "mx2.test.", "mx3.test.", "mx4.test.")
+        # Breaks (and fails the test) unless the 3 probes wait for each other.
+        barrier = threading.Barrier(3, timeout=5)
+        probed = []
+
+        def probe(host):
+            probed.append(host)
+            barrier.wait()
+            return {"mx1.test": True, "mx2.test": False, "mx3.test": True}[host]
+
+        findings: list[FindingData] = []
+        with patch("app.scanners.dns._probe_open_relay", side_effect=probe):
+            await scanner._check_open_relay("example.com", resolver, findings)
+
+        assert sorted(probed) == ["mx1.test", "mx2.test", "mx3.test"]
+        assert len(findings) == 1
+        assert json.loads(findings[0].raw_data or "") == {"mx_open_relay": ["mx1.test", "mx3.test"]}
+
+    async def test_slow_host_is_abandoned(self, scanner, resolver, enabled, caplog):
+        self._with_mx(resolver, "slow.test.", "open.test.")
+        release = threading.Event()
+
+        def probe(host):
+            if host == "slow.test":
+                release.wait(5)
+            return True
+
+        findings: list[FindingData] = []
+        try:
+            with (
+                caplog.at_level(logging.DEBUG, logger="app.scanners.dns"),
+                patch("app.scanners.dns._RELAY_PROBE_DEADLINE", 0.2),
+                patch("app.scanners.dns._probe_open_relay", side_effect=probe),
+            ):
+                await scanner._check_open_relay("example.com", resolver, findings)
+        finally:
+            release.set()
+
+        assert [json.loads(f.raw_data or "") for f in findings] == [{"mx_open_relay": ["open.test"]}]
+        assert "open relay probe aborted for slow.test" in caplog.text
+
+    @pytest.mark.parametrize("answer", [
+        {"side_effect": dns.resolver.NoAnswer()},
+        {"side_effect": dns.exception.Timeout()},
+        {"return_value": FakeDnsAnswer([FakeMxRecord(".")])},
+    ], ids=["no-mx", "dns-timeout", "null-mx"])
+    async def test_nothing_to_probe(self, scanner, resolver, enabled, answer):
+        resolver.resolve = AsyncMock(**answer)
+        findings: list[FindingData] = []
+        with patch("app.scanners.dns._probe_open_relay", return_value=True) as probe:
+            await scanner._check_open_relay("example.com", resolver, findings)
+        assert not probe.called
+        assert findings == []
 
 
 # ===================================================================

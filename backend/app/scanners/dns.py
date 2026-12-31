@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import string
 from dataclasses import dataclass
@@ -28,6 +29,10 @@ logger = logging.getLogger(__name__)
 # neither address can belong to a real mailbox.
 _RELAY_PROBE_SENDER = "relay-probe-sender@example.com"
 _RELAY_PROBE_RECIPIENT = "relay-probe-recipient@example.com"
+
+# Overall limit for one host, in seconds: the timeout of the probe itself
+# applies to each SMTP exchange, not to the whole dialogue.
+_RELAY_PROBE_DEADLINE = 15.0
 
 
 @dataclass
@@ -66,6 +71,7 @@ class DnsScanner(BaseScanner):
             self._check_dnssec(domain, resolver, findings),
             self._check_mx(domain, resolver, findings),
             self._check_starttls_mx(domain, resolver, findings),
+            self._check_open_relay(domain, resolver, findings),
             self._check_caa(domain, resolver, findings),
             self._check_mta_sts(domain, resolver, findings),
             self._check_dane(domain, resolver, findings),
@@ -318,6 +324,68 @@ class DnsScanner(BaseScanner):
                     f"{', '.join(valid_certs)}."
                 ),
                 raw_data=json.dumps({"mx_valid_cert": valid_certs}),
+            ))
+
+    async def _check_open_relay(self, domain: str, resolver: dns.asyncresolver.Resolver, findings: list) -> None:
+        """Check whether the MX hosts relay mail for external domains (9.3).
+
+        Opt-in: unlike the other mail checks, this one asks the server to accept
+        a message it should refuse, which its operator may log or block.
+
+        Only an accepted external recipient raises a finding. A missing MX, a
+        blocked port 25 or a temporary reply is indeterminate and stays silent,
+        so the network the scan runs from can never degrade the score.
+        """
+        if not _open_relay_check_enabled():
+            logger.debug("dns: open relay check disabled, %s not probed", domain)
+            return
+
+        try:
+            mx_answers = await resolver.resolve(domain, "MX")
+            # dnspython types the answer items as the base ``Rdata``; cast to the
+            # concrete MX record type to expose the ``exchange`` attribute.
+            mx_hosts = [
+                str(cast(dns.rdtypes.ANY.MX.MX, r).exchange).rstrip(".")
+                for r in mx_answers
+            ]
+        except dns.exception.DNSException as exc:
+            logger.debug("dns: MX lookup for open relay failed for %s: %s", domain, exc)
+            return
+
+        probed_hosts = [h for h in mx_hosts if h][:3]
+        loop = asyncio.get_running_loop()
+
+        async def _probe(mx_host: str) -> bool | None:
+            try:
+                return await asyncio.wait_for(
+                    loop.run_in_executor(None, _probe_open_relay, mx_host),
+                    timeout=_RELAY_PROBE_DEADLINE,
+                )
+            except (asyncio.TimeoutError, OSError) as exc:
+                logger.debug("dns: open relay probe aborted for %s: %r", mx_host, exc)
+                return None
+
+        results = await asyncio.gather(*(_probe(h) for h in probed_hosts))
+        open_relays = [h for h, accepted in zip(probed_hosts, results) if accepted]
+
+        if open_relays:
+            findings.append(FindingData(
+                severity="critical",
+                title="Open mail relay",
+                description=(
+                    "The following mail server(s) accepted, without authentication, "
+                    "a recipient in an external domain they do not host: "
+                    f"{', '.join(open_relays)}. An open relay lets anyone send spam "
+                    "or phishing through the server and gets it blocklisted. The "
+                    "probe stopped before the DATA command: no message was sent, "
+                    "so actual delivery was not verified."
+                ),
+                remediation=(
+                    "Restrict relaying to authenticated users and trusted networks, "
+                    "and reject recipients outside the hosted domains "
+                    "(e.g. reject_unauth_destination in Postfix)."
+                ),
+                raw_data=json.dumps({"mx_open_relay": open_relays}),
             ))
 
     # --- Phase 1: new checks ---
@@ -652,6 +720,11 @@ def _probe_starttls(mx_host: str, timeout: float = 7.0) -> MxProbeResult:
         # only the connection teardown blew up).
         logger.debug("dns: SMTP probe failed for %s: %s", mx_host, exc)
         return result
+
+
+def _open_relay_check_enabled() -> bool:
+    """Whether the operator opted in to the open relay check (off by default)."""
+    return os.getenv("OPEN_RELAY_CHECK", "").strip().lower() in ("1", "true", "yes")
 
 
 def _probe_open_relay(mx_host: str, port: int = 25, timeout: float = 7.0) -> bool | None:

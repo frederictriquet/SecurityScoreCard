@@ -22,7 +22,7 @@ import respx
 from app.scanners.headers import HeadersScanner, _check_cookies, COOKIE_PROBE_PATHS
 from app.scanners.tls import TlsScanner, _fetch_cert_sync
 from app.scanners.subdomains import SubdomainsScanner, _fetch_subdomains
-from app.scanners.dns import DnsScanner
+from app.scanners.dns import DnsScanner, MxProbeResult
 from app.scanners.leaks import LeaksScanner
 from app.scanners.reputation import ReputationScanner
 from app.scanners.base import ScanResult
@@ -265,7 +265,11 @@ class TestDnsPartialTimeout:
         mock_resolver.nameservers = ["8.8.8.8"]
         mock_resolver.resolve = AsyncMock(side_effect=selective_timeout)
 
-        with patch("app.scanners.dns.dns.asyncresolver.Resolver", return_value=mock_resolver):
+        with (
+            patch("app.scanners.dns.dns.asyncresolver.Resolver", return_value=mock_resolver),
+            patch("app.scanners.dns._probe_starttls", return_value=MxProbeResult(starttls=None)),
+            patch("app.scanners.dns._probe_open_relay", return_value=None),
+        ):
             result = await scanner.scan("example.com")
 
         # The scan completes despite the SPF timeout

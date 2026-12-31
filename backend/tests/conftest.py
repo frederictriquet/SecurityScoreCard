@@ -1,7 +1,10 @@
 """Shared fixtures for the SecurityScoreCard test suite."""
 
 import os
+import socketserver
 import tempfile
+import threading
+from contextlib import contextmanager
 
 # Create a temporary SQLite file for the tests.
 # In-memory SQLite + StaticPool does not support concurrent sessions
@@ -114,6 +117,51 @@ def mock_resolver():
     resolver = AsyncMock(spec=dns.asyncresolver.Resolver)
     resolver.nameservers = ["8.8.8.8", "1.1.1.1"]
     return resolver
+
+
+# ---------------------------------------------------------------------------
+# Local SMTP server
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def fake_smtp_server(**replies: str | None):
+    """Run a local SMTP server and yield ``(port, received command lines)``.
+
+    ``replies`` overrides the reply to a verb; None means never answering it.
+    """
+    answers = {
+        "EHLO": "250 fake.test",
+        "MAIL": "250 OK",
+        "RCPT": "250 OK",
+        "DATA": "354 Go ahead",
+        "QUIT": "221 Bye",
+        **replies,
+    }
+    received: list[str] = []
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(b"220 fake.test ESMTP\r\n")
+            for raw in self.rfile:
+                line = raw.decode("ascii").rstrip("\r\n")
+                received.append(line)
+                verb = line.split(" ")[0].upper()
+                answer = answers.get(verb, "502 Command not implemented")
+                if answer is None:
+                    continue
+                self.wfile.write(f"{answer}\r\n".encode("ascii"))
+                if verb == "QUIT":
+                    return
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield server.server_address[1], received
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 # ---------------------------------------------------------------------------
