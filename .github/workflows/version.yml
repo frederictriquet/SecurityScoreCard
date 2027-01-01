@@ -28,7 +28,7 @@ jobs:
 
       - name: Bump version based on conventional commits
         id: tag
-        uses: mathieudutour/github-tag-action@v6.2
+        uses: mathieudutour/github-tag-action@v7
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           # Tag the tested commit: github.sha is the current tip of master.
