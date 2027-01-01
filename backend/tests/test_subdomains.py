@@ -400,6 +400,7 @@ class TestPlainHttp:
 
         assert finding.severity == "medium"
         assert "www.example.com (password prompt, HTTPS available)" in finding.description
+        assert finding.raw_data is not None
         assert json.loads(finding.raw_data) == {"plain_http_subdomains": [{
             "host": "www.example.com",
             "status": 401,
@@ -518,7 +519,9 @@ class TestPinnedConnection:
         server = await asyncio.start_server(serve, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         async with asyncio.timeout(5), server, _probe_client() as client:
-            response, _ = await _get_public(client, f"http://radio.example.com:{port}/")
+            fetched = await _get_public(client, f"http://radio.example.com:{port}/")
+            assert fetched is not None
+            response, _ = fetched
 
         assert response.status_code == 200
 
@@ -574,7 +577,9 @@ class TestPinnedConnection:
 
         async with server, _probe_client() as client:
             for host in hosts:
-                response, url = await _get_public(client, f"https://{host}:{port}/")
+                fetched = await _get_public(client, f"https://{host}:{port}/")
+                assert fetched is not None
+                response, url = fetched
                 assert (response.status_code, str(url)) == (200, f"https://{host}:{port}/")
             with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
                 await _get_public(client, f"https://c.example.com:{port}/")
@@ -635,6 +640,7 @@ class TestInternalNames:
         [finding] = await self._internal(f"{label}.example.com", "www.example.com")
 
         assert finding.severity == "medium"
+        assert finding.raw_data is not None
         assert json.loads(finding.raw_data) == {"internal_subdomains": [f"{label}.example.com"]}
 
     @pytest.mark.parametrize("name, reported", [
@@ -646,6 +652,7 @@ class TestInternalNames:
     async def test_position_and_case(self, name, reported):
         [finding] = await self._internal(name)
 
+        assert finding.raw_data is not None
         assert json.loads(finding.raw_data) == {"internal_subdomains": [reported]}
 
     @pytest.mark.parametrize("name", [
@@ -660,6 +667,7 @@ class TestInternalNames:
         assert await self._internal(domain, f"www.{domain}", domain=domain) == []
 
         [finding] = await self._internal(f"www.{domain}", f"qa.{domain}", domain=domain)
+        assert finding.raw_data is not None
         assert json.loads(finding.raw_data) == {"internal_subdomains": [f"qa.{domain}"]}
 
     async def test_all_names_in_one_finding(self):
@@ -672,6 +680,7 @@ class TestInternalNames:
         assert finding.description.startswith("25 name(s) ")
         assert ", ".join(internal[:20]) + " (and more...)" in finding.description
         assert internal[20] not in finding.description
+        assert finding.raw_data is not None
         assert json.loads(finding.raw_data) == {"internal_subdomains": internal}
         [single] = await self._internal("dev.example.com")
         assert single.title == finding.title  # identifies the finding from one scan to the next
