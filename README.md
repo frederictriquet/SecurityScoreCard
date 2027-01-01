@@ -207,16 +207,59 @@ Anyone who can reach port 8080 can:
 apt update && apt install -y docker.io docker-compose-plugin
 ```
 
-### Install & run
+### Install from the published images
+
+Each release publishes both images on GHCR, so nothing is compiled on the server. They are built for `linux/amd64` only: on another architecture, [build from source](#build-from-source).
 
 ```bash
-git clone <repo-url> /opt/securityscorecard
+git clone https://github.com/frederictriquet/SecurityScoreCard.git /opt/securityscorecard
+cd /opt/securityscorecard
+cp .env.example .env
+```
+
+In `.env`, uncomment the two image lines:
+
+```bash
+BACKEND_IMAGE=ghcr.io/frederictriquet/securityscorecard-backend:latest
+FRONTEND_IMAGE=ghcr.io/frederictriquet/securityscorecard-frontend:latest
+```
+
+Then download the images and start the containers:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Do not use `--build` or `./dev.sh up` with this setup: both compile the images on the server.
+
+#### Choose a version
+
+`latest` is the most recent release. To stay on a given version, replace `latest` with its number, without the `v` of the Git tag and with the same number on both lines, for example `:0.1.0`. The [releases page](https://github.com/frederictriquet/SecurityScoreCard/releases) lists the versions.
+
+#### Update
+
+If `.env` pins a version, change the number on both lines first. With `latest`, leave `.env` as it is.
+
+```bash
+cd /opt/securityscorecard
+git pull
+docker compose pull && docker compose up -d
+```
+
+`git pull` updates `docker-compose.yml`, not the application, which comes from the images. Scans are kept in the `db_data` volume.
+
+### Build from source
+
+Leave `BACKEND_IMAGE` and `FRONTEND_IMAGE` commented out in `.env`.
+
+```bash
+git clone https://github.com/frederictriquet/SecurityScoreCard.git /opt/securityscorecard
 cd /opt/securityscorecard
 cp .env.example .env
 docker compose up -d --build
 ```
 
-### Update
+To update:
 
 ```bash
 cd /opt/securityscorecard
